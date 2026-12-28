@@ -8,7 +8,7 @@ mod qbittorrent;
 mod tandem;
 
 use crate::deliver::Progress;
-use crate::media::{Media, Meta, Work};
+use crate::media::{Media, Meta, Shelved, Work};
 use crate::torrent::Torrent;
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
@@ -178,6 +178,8 @@ pub trait Library: Send + Sync {
     async fn test(&self) -> Result<String>;
     /// Where the files of a work would go, for people to read.
     fn preview(&self, work: &Work, meta: &Meta, media: Media) -> Result<Vec<String>>;
+    /// The files of a work that this library takes, each with where it ends up, unless that is out of sight.
+    fn takes(&self, work: &Work, meta: &Meta, media: Media) -> Result<Vec<(String, Option<PathBuf>)>>;
     /// Bytes that `deliver` will report as progress.
     fn size(&self, work: &Work, meta: &Meta, media: Media) -> Result<u64>;
     async fn deliver(&self, d: Delivery<'_>) -> Result<Vec<String>>;
@@ -185,6 +187,24 @@ pub trait Library: Send + Sync {
     async fn after(&self, _paths: &[String]) -> Result<()> {
         Ok(())
     }
+
+    /// Its folder, when it is one that Porterr sees.
+    fn folder(&self) -> Option<&Path> {
+        None
+    }
+    /// Everything it holds already. `skip` are folders inside it that belong to other libraries.
+    async fn list(&self, media: &[Media], skip: &[PathBuf]) -> Result<Vec<Held>>;
+    /// Makes the files of a listed work readable, in `scratch` if need be. Returns the folder they are in.
+    async fn fetch(&self, work: &Work, scratch: &Path) -> Result<PathBuf>;
+    /// Deletes files of a listed work.
+    async fn remove(&self, work: &Work, files: &[String]) -> Result<()>;
+}
+
+/// Something a library holds.
+pub struct Held {
+    pub shelved: Shelved,
+    /// What the app itself says it is.
+    pub meta: Option<Meta>,
 }
 
 #[derive(Debug, Clone)]

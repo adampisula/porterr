@@ -142,6 +142,7 @@ pattern!(VOLUME, r"(?i)(?:^|[\s,._-])(?:volume|vol|tome?|v)\.?\s*(\d+(?:\.\d+)?)
 pattern!(CHAPTER, r"(?i)(?:^|[\s,._-])(?:chapter|chap|ch|c|issue)\.?\s*(\d+(?:\.\d+)?)\b|#\s*(\d+(?:\.\d+)?)");
 pattern!(TRAILING, r"\s(\d{1,4}(?:\.\d+)?)$");
 pattern!(SERIES_NO, r"(?i)^(.*?)[\s,#]*(?:book|vol\.?|volume|#)?\s*(\d+(?:\.\d+)?)$");
+pattern!(LEADING, r"^\d{1,3}(?:\.\d+)?\s*[-._]\s+");
 pattern!(BY, r"(?i)^(.+?)\s+by\s+(.+)$");
 
 /// Sorts the files of a download into the books they make up.
@@ -196,6 +197,91 @@ pub fn works(torrent: &str, files: &[(String, u64)], media: Media) -> Vec<Work> 
     out
 }
 
+/// One thing a library holds. The key stays the same when files are added to it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Shelved {
+    pub media: Media,
+    pub key: String,
+    pub work: Work,
+}
+
+/// Sorts the files of a whole library, which holds many downloads and maybe several types.
+pub fn shelve(files: &[(String, u64)], media: &[Media]) -> Vec<Shelved> {
+    let known = |list: &[&str], p: &str| list.contains(&ext(p).as_str()) && !stem(p).starts_with("._");
+    let mut out = vec![];
+    let mut used = std::collections::HashSet::new();
+    if media.contains(&Media::Audiobook) {
+        let mut homes: BTreeMap<String, Vec<(String, u64)>> = BTreeMap::new();
+        for f in files {
+            let d = folder(&f.0);
+            let home = if DISC.is_match(file_name(d)) { folder(d) } else { d };
+            // Files right in the library's own folder have nothing to do with each other.
+            let home = if home.is_empty() { &f.0 } else { home };
+            homes.entry(home.to_owned()).or_default().push(f.clone());
+        }
+        for (home, group) in homes.iter().filter(|(_, g)| g.iter().any(|f| known(AUDIO, &f.0))) {
+            let found = works(file_name(home), group, Media::Audiobook);
+            let alone = found.len() == 1;
+            for work in found {
+                used.extend(work.files.iter().map(|f| f.path.clone()));
+                let key = if alone { home.clone() } else { work.files[0].path.clone() };
+                out.push(Shelved { media: Media::Audiobook, key, work });
+            }
+        }
+    }
+    let books = media.contains(&Media::Book);
+    let mut groups: BTreeMap<(Media, String), Work> = BTreeMap::new();
+    for f in files.iter().filter(|f| !used.contains(&f.0)) {
+        let archive = ext(&f.0).starts_with("cb");
+        let (m, key, name) = if media.contains(&Media::Comic) && known(COMIC, &f.0) && (archive || !books) {
+            // “Berserk/v01.cbz” only says its series in the folder.
+            let parts = std::iter::once(stem(&f.0)).chain(folder(&f.0).rsplit('/'));
+            let name = parts.map(|p| comic(p).title).find(|t| !plain(t).is_empty()).unwrap_or_else(|| stem(&f.0).to_owned());
+            (Media::Comic, plain(&name), name)
+        } else if books && known(BOOK, &f.0) {
+            (Media::Book, format!("{}/{}", folder(&f.0), plain(stem(&f.0))), stem(&f.0).to_owned())
+        } else {
+            continue;
+        };
+        groups.entry((m, key)).or_insert_with(|| Work { name, files: vec![] }).files.push(WorkFile { path: f.0.clone(), size: f.1 });
+    }
+    out.extend(groups.into_iter().map(|((media, key), work)| Shelved { media, key, work }));
+    out
+}
+
+/// How a name can be read when the folders around it may say more, as in “Author/Series/2 - Title”.
+pub fn shelf_readings(work: &Work, media: Media) -> Vec<Meta> {
+    if media == Media::Comic {
+        return vec![Meta { title: work.name.clone(), ..Meta::default() }];
+    }
+    let bare = LEADING.replace(&work.name, "").into_owned();
+    let mut out = readings(if plain(&bare).is_empty() { &work.name } else { &bare });
+    // “Title - Subtitle (Author)”
+    if let Some(a) = PARENS.captures(&bare).map(|c| c[1].trim().to_owned()).filter(|a| !YEAR.is_match(a) && a.contains(' ')) {
+        out.push(Meta { title: tidy(&strip(&bare).0), authors: vec![a], ..Meta::default() });
+    }
+    let title = out[0].title.clone();
+    let mut dir = folder(&work.files[0].path);
+    while !dir.is_empty() {
+        let name = file_name(dir);
+        if !DISC.is_match(name) && name != work.name {
+            let (s, _) = strip(name);
+            out.extend(s.split(" - ").map(tidy).filter(|a| !plain(a).is_empty()).map(|a| Meta { title: title.clone(), authors: vec![a], ..Meta::default() }));
+        }
+        dir = folder(dir);
+    }
+    out
+}
+
+/// What to call it until something better is known.
+pub fn guess(work: &Work, media: Media) -> Meta {
+    if media != Media::Comic && work.name.contains(" -- ") {
+        return readings(&work.name).remove(0);
+    }
+    let name = if media == Media::Comic { work.name.clone() } else { tidy(&strip(&LEADING.replace(&work.name, "")).0) };
+    Meta { title: if plain(&name).is_empty() { work.name.clone() } else { name }, ..Meta::default() }
+}
+
 /// Which disc folders a file sits in, below the folder of its audiobook.
 pub fn disc(path: &str) -> Option<&str> {
     Some(file_name(folder(path))).filter(|d| DISC.is_match(d))
@@ -218,7 +304,7 @@ fn tidy(s: &str) -> String {
 fn strip(name: &str) -> (String, String) {
     let mut s = name.replace('_', " ");
     if !s.contains(' ') {
-        s = s.replace('.', " ");
+        s = s.replace(['.', '-'], " ");
     }
     let s = BRACKETS.replace_all(&s, " ").into_owned();
     let year = PARENS.captures_iter(&s).map(|c| c[1].trim().to_owned()).find(|p| YEAR.is_match(p)).unwrap_or_default();
@@ -228,6 +314,11 @@ fn strip(name: &str) -> (String, String) {
 /// The ways a name can be read. “A - B” may be author and title, or the other way round.
 pub fn readings(name: &str) -> Vec<Meta> {
     let (s, mut year) = strip(name);
+    // “Title -- Author, Author -- year -- publisher -- …”
+    if let [title, author, _, ..] = s.split(" -- ").map(tidy).collect::<Vec<_>>().as_slice() {
+        let authors = author.split(", ").map(|a| a.trim_matches([' ', ',']).to_owned()).filter(|a| !a.is_empty()).collect();
+        return vec![Meta { title: title.clone(), authors, ..Meta::default() }];
+    }
     let mut parts: Vec<String> = s.split(" - ").map(tidy).filter(|p| !p.is_empty()).collect();
     if parts.len() > 1 && YEAR.is_match(&parts[0]) {
         year = parts.remove(0);
@@ -387,6 +478,8 @@ mod tests {
         assert_eq!(first("[M4B] Andy Weir - Project Hail Mary"), ("Project Hail Mary".into(), "Andy Weir".into()));
         assert_eq!(first("The Subtle Art of Not Giving a Fck by Mark Manson (Unabridged)"), ("The Subtle Art of Not Giving a Fck".into(), "Mark Manson".into()));
         assert_eq!(first("Ready Player One (265)"), ("Ready Player One".into(), "".into()));
+        assert_eq!(first("Engineering Software Products_ An Introduction -- Ian Sommerville -- 1, 2019 -- Pearson"), ("Engineering Software Products An Introduction".into(), "Ian Sommerville".into()));
+        assert_eq!(first("practical-electronics").0, "practical electronics");
         assert_eq!(first("dune"), ("dune".into(), "".into()));
         let m = readings("1968 - Do Androids Dream of Electric Sheep (Carpenter) 64k 06.46.01 {193mb}").remove(0);
         assert_eq!((m.title.as_str(), m.year.as_str()), ("Do Androids Dream of Electric Sheep", "1968"));
@@ -413,6 +506,25 @@ mod tests {
         assert_eq!(names("d", &["d/Dune part 1.m4b", "d/Dune part 2.m4b"], Media::Audiobook), [("d".into(), 2)]);
         assert_eq!(names("d", &["d/Dune.epub", "d/Dune.mobi", "d/Emma.epub", "d/x.nfo"], Media::Book).len(), 2);
         assert_eq!(names("B", &["B/Berserk v01.cbz", "B/Berserk v02.cbz"], Media::Comic), [("Berserk".into(), 2)]);
+    }
+    #[test]
+    fn shelves_a_library() {
+        let f = files(&[
+            "Dan Simmons - The Hyperion Cantos/01 - Hyperion/h1.mp3", "Dan Simmons - The Hyperion Cantos/01 - Hyperion/h2.mp3", "Dan Simmons - The Hyperion Cantos/02 - Fall/f1.mp3",
+            "A Little Life.m4b", "Emma.mp3", "Ann/X/CD1/1.mp3", "Ann/X/CD2/1.mp3", "Ann/X/cover.jpg", "Ann/X/X.epub",
+            "Berserk/BERSERK vol.01.cbz", "Berserk/v02.cbz", "Maus/Volume 1/ch1.cbz", "Dune/Dune (1)/Dune.epub", "Dune/Dune (1)/Dune.mobi", "Other/Dune.epub", "Uni/Maths.pdf",
+        ]);
+        let all: Vec<_> = shelve(&f, ALL).into_iter().map(|s| (s.media.word(), s.work.name, s.work.files.len())).collect();
+        let has = |m: &'static str, n: &str, c| all.iter().filter(|x| **x == (m, n.to_owned(), c)).count();
+        assert_eq!((has("audiobook", "01 - Hyperion", 2), has("audiobook", "02 - Fall", 1), has("audiobook", "A Little Life", 1), has("audiobook", "Emma", 1), has("audiobook", "X", 4)), (1, 1, 1, 1, 1), "{all:?}");
+        assert_eq!((has("comic", "BERSERK", 2), has("comic", "Maus", 1), has("book", "Dune", 2), has("book", "Dune", 1), has("book", "Maths", 1)), (1, 1, 1, 1, 1), "{all:?}");
+        assert_eq!(all.len(), 10, "{all:?}");
+        // A comic library may hold PDFs, and a book library ignores comics.
+        assert_eq!(shelve(&files(&["Maus/Maus.pdf"]), &[Media::Comic])[0].media, Media::Comic);
+        assert_eq!(shelve(&files(&["Maus/Maus.cbz"]), &[Media::Book]), []);
+        let hyperion = &shelve(&f, &[Media::Audiobook]).into_iter().find(|s| s.work.name == "01 - Hyperion").unwrap().work;
+        assert!(shelf_readings(hyperion, Media::Audiobook).iter().any(|m| m.title == "Hyperion" && m.authors == ["Dan Simmons"]));
+        assert_eq!(guess(hyperion, Media::Audiobook).title, "Hyperion");
     }
     #[test]
     fn guesses_media() {

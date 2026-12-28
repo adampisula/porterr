@@ -1,9 +1,9 @@
 //! Libraries that are folders. The apps differ in their default layout and in how they are told
 //! that something new is there.
 
-use super::{Delivery, Field, Input, Kind, Library, Open, Settings, Type, field, send};
+use super::{Delivery, Field, Held, Input, Kind, Library, Open, Settings, Type, field, send};
 use crate::deliver;
-use crate::media::{ALL, Media, Meta, Work};
+use crate::media::{ALL, Media, Meta, Work, shelve};
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -145,6 +145,10 @@ impl Library for Folder {
         Ok(self.plan(work, meta, media)?.into_iter().map(|(_, to)| self.folder.join(to).display().to_string()).collect())
     }
 
+    fn takes(&self, work: &Work, meta: &Meta, media: Media) -> Result<Vec<(String, Option<PathBuf>)>> {
+        Ok(self.plan(work, meta, media)?.into_iter().map(|(from, to)| (from, Some(self.folder.join(to)))).collect())
+    }
+
     fn size(&self, work: &Work, meta: &Meta, media: Media) -> Result<u64> {
         let plan = self.plan(work, meta, media)?;
         Ok(work.files.iter().filter(|f| plan.iter().any(|(from, _)| *from == f.path)).map(|f| f.size).sum())
@@ -154,6 +158,22 @@ impl Library for Folder {
         let plan = self.plan(d.work, d.meta, d.media)?;
         let (root, folder) = (d.root.to_owned(), self.folder.clone());
         tokio::task::spawn_blocking(move || deliver::copy(&root, &folder, &plan, d.replace, &d.progress)).await?
+    }
+
+    fn folder(&self) -> Option<&Path> {
+        Some(&self.folder)
+    }
+    async fn list(&self, media: &[Media], skip: &[PathBuf]) -> Result<Vec<Held>> {
+        let (folder, skip, media) = (self.folder.clone(), skip.to_owned(), media.to_owned());
+        tokio::task::spawn_blocking(move || Ok(shelve(&deliver::walk(&folder, &skip)?, &media).into_iter().map(|shelved| Held { shelved, meta: None }).collect())).await?
+    }
+    async fn fetch(&self, _: &Work, _: &Path) -> Result<PathBuf> {
+        ensure!(self.folder.is_dir(), "The folder {} does not exist, or Porterr can’t see it.", self.folder.display());
+        Ok(self.folder.clone())
+    }
+    async fn remove(&self, _: &Work, files: &[String]) -> Result<()> {
+        let (folder, files) = (self.folder.clone(), files.to_owned());
+        tokio::task::spawn_blocking(move || deliver::clear(&folder, &files)).await?
     }
 
     async fn after(&self, paths: &[String]) -> Result<()> {
@@ -175,7 +195,11 @@ impl Library for Folder {
             App::Kavita => {
                 // Kavita scans the series that a folder belongs to, by the path it knows.
                 let mut folders: Vec<PathBuf> = paths.iter().filter_map(|p| {
-                    let rel = Path::new(p).strip_prefix(&self.folder).ok()?.parent()?;
+                    let mut rel = Path::new(p).strip_prefix(&self.folder).ok()?.parent()?;
+                    // After a move its folder may be gone.
+                    while !self.folder.join(rel).is_dir() {
+                        rel = rel.parent()?;
+                    }
                     Some(if self.remote.is_empty() { self.folder.join(rel) } else { Path::new(&self.remote).join(rel) })
                 }).collect();
                 folders.sort();

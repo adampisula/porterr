@@ -68,6 +68,11 @@ impl App {
         futures_util::future::join_all(asked).await.into_iter().flatten().collect()
     }
 
+    /// Where files wait that a library only hands out over the network.
+    pub fn scratch(&self, item: i64) -> PathBuf {
+        self.data.join("carry").join(item.to_string())
+    }
+
     /// Starts work on an item unless it is being worked on. Returns whether it started.
     pub fn start(self: &Arc<Self>, id: i64) -> bool {
         if !self.running.lock().unwrap().insert(id) {
@@ -171,12 +176,19 @@ async fn work_on(app: &Arc<App>, id: i64) -> Result<()> {
         app.changed();
         identify(app, &item).await?;
     }
-    let works = app.db.works(id)?;
+    let mut works = app.db.works(id)?;
+    if works.iter().any(|w| w.state == "unknown") {
+        crate::shelf::resolve(app, &item, &works).await?;
+        works = app.db.works(id)?;
+    }
     let open: Vec<_> = works.iter().filter(|w| w.state == "asking").collect();
     if let Some(first) = open.first() {
         app.db.set_state(id, "review", None)?;
         let title = if open.len() == 1 { format!("Which {} is “{}”?", item.media.word(), first.name) } else { format!("{} needs {} answers", item.name, open.len()) };
-        app.notify(Event::Ask, id, title, "Porterr isn’t sure what this is. Open it to choose.".into());
+        // Someone who sorts a library is looking at Porterr, and may have sent a hundred of these.
+        if item.from_library.is_none() {
+            app.notify(Event::Ask, id, title, "Porterr isn’t sure what this is. Open it to choose.".into());
+        }
         return Ok(());
     }
     deliver(app, &item, &works).await
@@ -200,11 +212,12 @@ async fn identify(app: &Arc<App>, item: &Item) -> Result<()> {
     for w in found {
         let (r, copy) = (root.clone(), w.clone());
         let tags = tokio::task::spawn_blocking(move || media::tags(&r, &copy)).await?;
+        let to: Vec<i64> = app.db.deliveries(item.id)?.iter().map(|d| d.library_id).collect();
         let (meta, candidates) = match item.preset.clone().filter(|_| alone) {
             Some(m) => (Some(m), vec![]),
             None => {
-                let candidates = recognise(app, &w, item, alone, tags).await;
-                let sure = matcher::sure(&candidates).map(|c| c.meta.clone()).or_else(|| same_place(app, item, &w, &candidates));
+                let candidates = recognise(app, item.media, names(item.media, std::iter::once(&w.name).chain(alone.then_some(&item.name))), tags.as_ref()).await;
+                let sure = matcher::sure(&candidates).map(|c| c.meta.clone()).or_else(|| same_place(app, &to, item.media, &w, &candidates));
                 (sure, candidates)
             }
         };
@@ -222,57 +235,77 @@ async fn identify(app: &Arc<App>, item: &Item) -> Result<()> {
 }
 
 /// The best candidate, if every library would put the files in the same place for its namesakes.
-fn same_place(app: &App, item: &Item, w: &Work, candidates: &[Candidate]) -> Option<Meta> {
+pub fn same_place(app: &App, to: &[i64], media: Media, w: &Work, candidates: &[Candidate]) -> Option<Meta> {
     let (first, rivals) = matcher::namesakes(candidates)?;
-    for d in app.db.deliveries(item.id).ok()? {
-        let library = app.library(d.library_id).ok()?;
-        let paths = library.preview(w, first, item.media).ok()?;
-        if !rivals.iter().all(|r| library.preview(w, r, item.media).is_ok_and(|p| p == paths)) {
+    for id in to {
+        let library = app.library(*id).ok()?;
+        let paths = library.preview(w, first, media).ok()?;
+        if !rivals.iter().all(|r| library.preview(w, r, media).is_ok_and(|p| p == paths)) {
             return None;
         }
     }
     Some(first.clone())
 }
 
-async fn recognise(app: &App, w: &Work, item: &Item, alone: bool, tags: Option<Meta>) -> Vec<Candidate> {
+/// Every way to read the names a download goes by.
+fn names<'a>(media: Media, all: impl Iterator<Item = &'a String>) -> Vec<Meta> {
     let mut names = vec![];
-    for n in std::iter::once(&w.name).chain(alone.then_some(&item.name)) {
-        if item.media == Media::Comic {
+    for n in all {
+        if media == Media::Comic {
             names.push(Meta { title: media::comic(n).title, ..Meta::default() });
             names.push(media::readings(n).remove(0));
         } else {
             names.extend(media::readings(n));
         }
     }
+    names
+}
+
+/// Asks the lookups about what the tags and the names say, and ranks the answers.
+pub async fn recognise(app: &App, media: Media, mut names: Vec<Meta>, tags: Option<&Meta>) -> Vec<Candidate> {
     names.retain(|m| !media::plain(&m.title).is_empty());
     names.dedup();
     let mut found = vec![];
     // The tags first, then the likeliest readings of the name.
     let mut asked: Vec<(String, String)> = vec![];
-    for m in tags.iter().chain(&names).take(4) {
-        let q = Query { title: m.title.clone(), author: if item.media == Media::Comic { String::new() } else { m.authors.first().cloned().unwrap_or_default() }, media: item.media };
+    for m in tags.into_iter().chain(&names).take(4) {
+        let q = Query { title: m.title.clone(), author: if media == Media::Comic { String::new() } else { m.authors.first().cloned().unwrap_or_default() }, media };
         let key = (media::plain(&q.title), media::plain(&q.author));
         if asked.contains(&key) {
             continue;
         }
         asked.push(key);
         found.extend(app.search(&q).await);
-        if matcher::sure(&matcher::rank(found.clone(), tags.as_ref(), &names, item.media)).is_some() {
+        if matcher::sure(&matcher::rank(found.clone(), tags, &names, media)).is_some() {
             break;
         }
     }
-    matcher::rank(found, tags.as_ref(), &names, item.media)
+    matcher::rank(found, tags, &names, media)
 }
 
 async fn deliver(app: &Arc<App>, item: &Item, works: &[WorkRow]) -> Result<()> {
-    let works: Vec<(&WorkRow, Work, &Meta)> = works.iter().filter(|w| w.state == "set").filter_map(|w| Some((w, Work { name: w.name.clone(), files: w.files.clone() }, w.meta.as_ref()?))).collect();
+    let mut works: Vec<(&WorkRow, Work, &Meta)> = works.iter().filter(|w| w.state == "set").filter_map(|w| Some((w, Work { name: w.name.clone(), files: w.files.clone() }, w.meta.as_ref()?))).collect();
     if works.is_empty() {
         app.db.set_state(item.id, "done", None)?;
         return Ok(());
     }
     app.db.set_state(item.id, "delivering", None)?;
     let item = app.db.item(item.id)?.context("The item was removed.")?;
-    let root = PathBuf::from(item.root.as_deref().context("Porterr doesn’t know where the files are.")?);
+    let scratch = app.scratch(item.id);
+    let root = match item.from_library {
+        None => PathBuf::from(item.root.as_deref().context("Porterr doesn’t know where the files are.")?),
+        Some(from) => {
+            let (library, mut root) = (app.library(from)?, PathBuf::new());
+            for (_, w, _) in &mut works {
+                root = library.fetch(w, &scratch).await?;
+                // An app may not say how large its files are.
+                for f in w.files.iter_mut().filter(|f| f.size == 0) {
+                    f.size = std::fs::metadata(crate::deliver::inside(&root, &f.path)?).map_or(0, |m| m.len());
+                }
+            }
+            root
+        }
+    };
     for d in app.db.deliveries(item.id)?.into_iter().filter(|d| d.state != "done") {
         let replace = app.replace.lock().unwrap().remove(&d.id);
         app.db.lock().execute("UPDATE deliveries SET state = 'copying', progress = 0, error = NULL, conflict = 0 WHERE id = ?1", [d.id])?;
@@ -296,8 +329,19 @@ async fn deliver(app: &Arc<App>, item: &Item, works: &[WorkRow]) -> Result<()> {
         app.db.set_state(item.id, "failed", None)?;
         app.notify(Event::Failed, item.id, format!("{title} did not reach {}", failed.iter().map(|d| d.name.as_str()).collect::<Vec<_>>().join(", ")), first.error.clone().unwrap_or_default());
     } else {
-        app.db.set_state(item.id, "done", None)?;
+        let mut note = None;
+        if item.moves {
+            note = crate::shelf::clear(app, &item, &root, &works).await.context("Every copy arrived, but the originals are still there")?;
+        }
+        if item.from_library.is_some() {
+            let _ = std::fs::remove_dir_all(&scratch);
+        }
+        app.db.set_state(item.id, "done", note.as_deref())?;
         info!("item {}: delivered “{title}”", item.id);
+        app.read_again(all.iter().map(|d| d.library_id).chain(item.from_library.filter(|_| item.moves)));
+        if item.from_library.is_some() {
+            return Ok(());
+        }
         app.notify(Event::Delivered, item.id, title, format!("Delivered to {}", all.iter().map(|d| d.name.as_str()).collect::<Vec<_>>().join(", ")));
     }
     Ok(())

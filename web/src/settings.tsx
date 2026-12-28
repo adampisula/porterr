@@ -42,7 +42,7 @@ export function SettingsPage() {
       <Show when={admin()}>
         <section>
           <div class="line"><h2>Users</h2><button class="link end" onClick={() => show('user')}>Add a user</button></div>
-          <p class="muted lead">Members add torrents and sort them. Admins also change connections and users.</p>
+          <p class="muted lead">Members add torrents, answer questions and copy between libraries. Admins also move things, and change connections and users.</p>
           <ul class="panel list"><For each={users.latest}>{(u) => (
             <li class="line wrap-line"><div><b>{u.name}</b><p class="sub">{u.admin ? 'Admin' : 'Member'}</p></div>
               <Show when={u.id !== me()?.user?.id} fallback={<span class="end sub">You</span>}>

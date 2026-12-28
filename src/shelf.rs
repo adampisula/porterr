@@ -1,0 +1,405 @@
+//! What the libraries hold already, and carrying it from one to another. Reading a library changes
+//! nothing in it. Sending something makes an item, which then goes the way a download goes.
+
+use crate::api::App;
+use crate::conn::{Kind, Library};
+use crate::db::{self, Conn, Item, ShelfRow, WorkRow};
+use crate::deliver;
+use crate::engine;
+use crate::matcher;
+use crate::media::{self, Media, Meta, Work};
+use anyhow::{Context, Result, ensure};
+use rusqlite::params;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::Notify;
+use tracing::{info, warn};
+
+#[derive(Default)]
+pub struct Shelf {
+    /// Libraries that have to be read again.
+    dirty: Mutex<BTreeSet<i64>>,
+    reading: Mutex<Option<i64>>,
+    errors: Mutex<HashMap<i64, String>>,
+    /// Goes up with every change, so that browsers know when to fetch the list again.
+    version: AtomicU64,
+    wake: Notify,
+}
+
+impl App {
+    /// Has libraries read again, soon.
+    pub fn read_again(&self, libraries: impl IntoIterator<Item = i64>) {
+        self.shelf.dirty.lock().unwrap().extend(libraries);
+        self.shelf.wake.notify_one();
+    }
+    pub fn read_all(&self) {
+        self.read_again(self.db.active(Kind::Library, None).unwrap_or_default().into_iter().map(|c| c.id));
+    }
+    pub fn shelf_changed(&self) {
+        self.shelf.version.fetch_add(1, Ordering::Relaxed);
+        self.changed();
+    }
+    pub fn shelf_state(&self) -> Result<Value> {
+        let left: i64 = self.db.lock().query_row("SELECT COUNT(*) FROM shelf JOIN connections c ON c.id = library_id AND c.enabled WHERE state = 'new' AND gone_at IS NULL", [], |r| r.get(0))?;
+        let mut reading = self.shelf.dirty.lock().unwrap().clone();
+        reading.extend(*self.shelf.reading.lock().unwrap());
+        Ok(json!({ "version": self.shelf.version.load(Ordering::Relaxed), "reading": reading, "left": left, "errors": *self.shelf.errors.lock().unwrap() }))
+    }
+}
+
+pub async fn run(app: Arc<App>) {
+    app.read_all();
+    loop {
+        let next = app.shelf.dirty.lock().unwrap().pop_first();
+        if let Some(id) = next {
+            *app.shelf.reading.lock().unwrap() = Some(id);
+            app.changed();
+            let r = tokio::time::timeout(Duration::from_secs(600), read(&app, id)).await.unwrap_or_else(|_| Err(anyhow::anyhow!("Reading it took too long.")));
+            *app.shelf.reading.lock().unwrap() = None;
+            match r {
+                Ok(()) => _ = app.shelf.errors.lock().unwrap().remove(&id),
+                Err(e) => {
+                    warn!("library {id}: {e:#}");
+                    app.shelf.errors.lock().unwrap().insert(id, format!("{e:#}"));
+                }
+            }
+            app.shelf_changed();
+            continue;
+        }
+        // One at a time, to go easy on the lookups.
+        if let Some(row) = app.db.shelf("state = 'new' ORDER BY shelf.id LIMIT 1", &[]).ok().and_then(|mut r| r.pop()) {
+            if let Err(e) = learn(&app, &row).await {
+                warn!("“{}”: {e:#}", row.name);
+                let _ = app.db.lock().execute("UPDATE shelf SET state = 'unsure' WHERE id = ?1 AND state = 'new'", [row.id]);
+            }
+            app.shelf_changed();
+            continue;
+        }
+        if tokio::time::timeout(Duration::from_secs(6 * 3600), app.shelf.wake.notified()).await.is_err() {
+            app.read_all();
+        }
+    }
+}
+
+/// Lists a library and updates what Porterr knows about it.
+async fn read(app: &Arc<App>, id: i64) -> Result<()> {
+    let Some(conn) = app.db.conn(id)?.filter(|c| c.enabled && c.kind == Kind::Library) else { return Ok(()) };
+    let library = app.library(id)?;
+    let folder = library.folder().map(PathBuf::from);
+    // A library inside this one lists its own.
+    let mut skip = vec![];
+    for o in app.db.conns()?.iter().filter(|o| o.id != id && o.kind == Kind::Library) {
+        if let (Ok(o), Some(f)) = (app.library(o.id), &folder) {
+            skip.extend(o.folder().filter(|p| *p != f && p.starts_with(f)).map(PathBuf::from));
+        }
+    }
+    let held = library.list(&conn.media, &skip).await?;
+    let known = delivered(app, id)?;
+    let now = crate::now();
+    let mut c = app.db.lock();
+    let t = c.transaction()?;
+    let mut before: HashMap<(String, String), (i64, String)> = {
+        let mut q = t.prepare("SELECT media, key, id, state FROM shelf WHERE library_id = ?1")?;
+        q.query_map([id], |r| Ok(((r.get(0)?, r.get(1)?), (r.get(2)?, r.get(3)?))))?.collect::<rusqlite::Result<_>>()?
+    };
+    for h in &held {
+        let (w, media) = (&h.shelved.work, h.shelved.media);
+        let size: u64 = w.files.iter().map(|f| f.size).sum();
+        let said = h.meta.clone().or_else(|| w.files.iter().find_map(|f| known.get(&folder.as_ref()?.join(&f.path).display().to_string())).cloned());
+        let row = match before.remove(&(media.word().to_owned(), h.shelved.key.clone())) {
+            Some((row, state)) => {
+                t.execute("UPDATE shelf SET name = ?2, files = ?3, size = ?4, gone_at = NULL WHERE id = ?1", params![row, w.name, db::text(&w.files), size as i64])?;
+                if state == "set" && h.meta.is_none() {
+                    continue;
+                }
+                row
+            }
+            None => {
+                let guess = media::guess(w, media);
+                t.execute("INSERT INTO shelf (library_id, media, key, name, files, size, meta, state) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'new')", params![id, media.word(), h.shelved.key, w.name, db::text(&w.files), size as i64, db::text(&guess)])?;
+                t.last_insert_rowid()
+            }
+        };
+        if let Some(m) = said {
+            t.execute("UPDATE shelf SET meta = ?2, state = 'set' WHERE id = ?1", params![row, db::text(&m)])?;
+        }
+    }
+    // Kept for a while, since a share that isn't mounted looks like an empty library.
+    for (row, _) in before.into_values() {
+        t.execute("UPDATE shelf SET gone_at = COALESCE(gone_at, ?2) WHERE id = ?1", params![row, now])?;
+    }
+    t.execute("DELETE FROM shelf WHERE gone_at < ?1", [now - 30 * 86_400_000])?;
+    t.commit()?;
+    info!("{} holds {} titles", conn.name, held.len());
+    Ok(())
+}
+
+/// What Porterr itself put into a library, by path.
+fn delivered(app: &App, library: i64) -> Result<HashMap<String, Meta>> {
+    let c = app.db.lock();
+    let mut q = c.prepare("SELECT d.paths, w.id, w.meta FROM deliveries d JOIN works w ON w.item_id = d.item_id WHERE d.library_id = ?1 AND w.meta IS NOT NULL ORDER BY w.id")?;
+    let rows = q.query_map([library], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut out = HashMap::new();
+    for (paths, work, meta) in rows {
+        let (Ok(mut paths), Ok(meta)) = (serde_json::from_str::<BTreeMap<String, Vec<String>>>(&paths), serde_json::from_str::<Meta>(&meta)) else { continue };
+        out.extend(paths.remove(&work.to_string()).unwrap_or_default().into_iter().map(|p| (p, meta.clone())));
+    }
+    Ok(out)
+}
+
+/// Works out what one thing in a library is.
+async fn learn(app: &Arc<App>, row: &ShelfRow) -> Result<()> {
+    let root = app.library(row.library_id)?.folder().map(PathBuf::from);
+    let work = Work { name: row.name.clone(), files: row.files.clone() };
+    let copy = work.clone();
+    let tags = tokio::task::spawn_blocking(move || media::tags(&root?, &copy)).await?;
+    let candidates = engine::recognise(app, row.media, media::shelf_readings(&work, row.media), tags.as_ref()).await;
+    let sure = matcher::sure(&candidates).map(|c| &c.meta).or_else(|| matcher::namesakes(&candidates).map(|n| n.0));
+    // A comic only needs its series, and here the folder and the files agree on that.
+    let filed = row.media == Media::Comic && row.files.iter().all(|f| f.path.rsplit('/').nth(1).is_some_and(|d| media::plain(d) == media::plain(&row.name)));
+    let state = if sure.is_some() { "sure" } else if filed { "set" } else { "unsure" };
+    let meta = sure.or(tags.as_ref()).unwrap_or(&row.meta);
+    app.db.lock().execute("UPDATE shelf SET meta = ?2, candidates = ?3, state = ?4 WHERE id = ?1 AND state = 'new'", params![row.id, db::text(meta), db::text(&candidates), state])?;
+    Ok(())
+}
+
+/// The same for every copy of one title, whichever library it is in.
+pub fn group(media: Media, m: &Meta) -> String {
+    let title = media::plain(&m.title);
+    let title = ["the ", "a ", "an "].iter().find_map(|a| title.strip_prefix(a)).unwrap_or(&title);
+    // Comics are series, and their lookups disagree on whom to name.
+    let author = if media == Media::Comic { String::new() } else { m.authors.first().map(|a| media::plain(a)).unwrap_or_default() };
+    format!("{}|{title}|{author}", media.word())
+}
+
+// ---- from one library to others ----
+
+#[derive(Debug, Deserialize)]
+pub struct Order {
+    ids: Vec<i64>,
+    to: Vec<i64>,
+    #[serde(default)]
+    pub moves: bool,
+    /// Use the names as they are shown, instead of asking about unclear ones.
+    #[serde(default)]
+    trust: bool,
+}
+
+struct Plan {
+    row: ShelfRow,
+    /// Nothing when it has to be looked up or asked about first.
+    meta: Option<Meta>,
+    /// Where it goes: the library, and the paths there.
+    to: Vec<(Conn, Vec<String>)>,
+    /// Libraries that have it, so a copy would only double it.
+    there: Vec<String>,
+    /// Files that no library takes.
+    stays: Vec<String>,
+    /// Why it can't go.
+    not: Option<String>,
+}
+
+fn plans(app: &App, o: &Order) -> Result<Vec<Plan>> {
+    let all = app.db.shelf("1", &[])?;
+    let held: HashSet<(i64, String)> = all.iter().map(|r| (r.library_id, group(r.media, &r.meta))).collect();
+    let busy: HashSet<i64> = app.db.items("shelf_id IS NOT NULL AND state != 'done'", &[])?.iter().filter_map(|i| i.shelf_id).collect();
+    let libraries: Vec<Conn> = app.db.active(Kind::Library, None)?.into_iter().filter(|c| o.to.contains(&c.id)).collect();
+    let wanted: HashSet<i64> = o.ids.iter().copied().collect();
+    all.into_iter().filter(|r| wanted.contains(&r.id)).map(|row| plan(app, o, row, &libraries, &held, &busy)).collect()
+}
+
+fn plan(app: &App, o: &Order, row: ShelfRow, libraries: &[Conn], held: &HashSet<(i64, String)>, busy: &HashSet<i64>) -> Result<Plan> {
+    let mut fits: Vec<&Conn> = libraries.iter().filter(|c| c.media.contains(&row.media) && (o.moves || c.id != row.library_id)).collect();
+    let mut there = vec![];
+    if !o.moves {
+        let g = group(row.media, &row.meta);
+        fits.retain(|c| {
+            let has = held.contains(&(c.id, g.clone()));
+            if has {
+                there.push(c.name.clone());
+            }
+            !has
+        });
+    }
+    let work = Work { name: row.name.clone(), files: row.files.clone() };
+    let ids: Vec<i64> = fits.iter().map(|c| c.id).collect();
+    let meta = match row.state.as_str() {
+        "set" => Some(row.meta.clone()),
+        "sure" if matcher::sure(&row.candidates).is_some() => Some(row.meta.clone()),
+        "sure" => engine::same_place(app, &ids, row.media, &work, &row.candidates),
+        "new" => None,
+        _ => o.trust.then(|| row.meta.clone()),
+    };
+    let mut p = Plan { row, meta, to: vec![], there, stays: vec![], not: None };
+    if busy.contains(&p.row.id) {
+        p.not = Some("It is on its way already.".into());
+    } else if fits.is_empty() {
+        p.not = Some(if p.there.is_empty() { format!("None of these libraries takes {}s.", p.row.media.word()) } else { format!("{} has it already.", p.there.join(" and ")) });
+    }
+    let (mut taken, mut moved) = (HashSet::new(), false);
+    for c in fits {
+        let library = app.library(c.id)?;
+        match library.takes(&work, p.meta.as_ref().unwrap_or(&p.row.meta), p.row.media) {
+            Ok(files) => {
+                let from = (c.id == p.row.library_id).then(|| library.folder().map(PathBuf::from)).flatten();
+                moved |= files.iter().any(|(src, dst)| from.is_none() || from.as_ref().map(|f| f.join(src)) != *dst);
+                p.to.push((c.clone(), library.preview(&work, p.meta.as_ref().unwrap_or(&p.row.meta), p.row.media)?));
+                taken.extend(files.into_iter().map(|f| f.0));
+            }
+            Err(e) => p.not = p.not.take().or(Some(format!("{} can’t take it. {e:#}", c.name))),
+        }
+    }
+    if p.not.is_none() && p.meta.is_some() && !moved {
+        p.not = Some("It is in the right place already.".into());
+    }
+    p.stays = work.files.iter().map(|f| f.path.clone()).filter(|f| !taken.contains(f)).collect();
+    Ok(p)
+}
+
+/// Where everything would go, for people to read first.
+pub fn preview(app: &App, o: &Order) -> Result<Vec<Value>> {
+    Ok(plans(app, o)?.into_iter().map(|p| {
+        let to: Vec<_> = p.to.iter().map(|(c, paths)| json!({ "library_id": c.id, "name": c.name, "label": c.label, "paths": paths })).collect();
+        json!({ "id": p.row.id, "title": p.meta.as_ref().unwrap_or(&p.row.meta).title, "asks": p.meta.is_none(), "to": to, "there": p.there, "stays": p.stays, "not": p.not })
+    }).collect())
+}
+
+/// Starts carrying. Returns how many went, and why others didn't.
+pub fn send(app: &Arc<App>, o: &Order, by: &str) -> Result<Value> {
+    let (mut ids, mut left) = (vec![], vec![]);
+    for p in plans(app, o)? {
+        if let Some(why) = p.not {
+            left.push(json!({ "title": p.row.meta.title, "why": why }));
+            continue;
+        }
+        let from = app.db.conn(p.row.library_id)?.context("This library was removed.")?;
+        let (state, r, now) = (if p.meta.is_some() { "set" } else if p.row.state == "new" { "unknown" } else { "asking" }, &p.row, crate::now());
+        let mut c = app.db.lock();
+        let t = c.transaction()?;
+        t.execute(
+            "INSERT INTO items (media, hashes, name, state, progress, size, added_by, created_at, seen_at, from_library, from_name, shelf_id, moves) VALUES (?1, '[]', ?2, 'checking', 1, ?3, ?4, ?5, ?5, ?6, ?7, ?8, ?9)",
+            params![r.media.word(), r.name, r.size as i64, by, now, from.id, from.name, r.id, o.moves],
+        )?;
+        let id = t.last_insert_rowid();
+        t.execute("INSERT INTO works (item_id, name, files, candidates, meta, state) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![id, r.name, db::text(&r.files), db::text(&r.candidates), p.meta.as_ref().map(db::text), state])?;
+        for (l, _) in &p.to {
+            t.execute("INSERT INTO deliveries (item_id, library_id, name, label) VALUES (?1, ?2, ?3, ?4)", params![id, l.id, l.name, l.label])?;
+        }
+        t.commit()?;
+        ids.push(id);
+    }
+    info!("{by} sends {} titles{}", ids.len(), if o.moves { " and removes the originals" } else { "" });
+    ids.iter().for_each(|id| _ = app.start(*id));
+    app.changed();
+    Ok(json!({ "started": ids.len(), "left": left }))
+}
+
+/// Looks up works that were sent before Porterr knew what they are.
+pub async fn resolve(app: &Arc<App>, item: &Item, works: &[WorkRow]) -> Result<()> {
+    for w in works.iter().filter(|w| w.state == "unknown") {
+        let library = app.library(item.from_library.context("no library")?)?;
+        let (root, work) = (library.folder().map(PathBuf::from), Work { name: w.name.clone(), files: w.files.clone() });
+        let copy = work.clone();
+        let tags = tokio::task::spawn_blocking(move || media::tags(&root?, &copy)).await?;
+        let candidates = engine::recognise(app, item.media, media::shelf_readings(&work, item.media), tags.as_ref()).await;
+        let to: Vec<i64> = app.db.deliveries(item.id)?.iter().map(|d| d.library_id).collect();
+        let meta = matcher::sure(&candidates).map(|c| c.meta.clone()).or_else(|| engine::same_place(app, &to, item.media, &work, &candidates));
+        app.db.lock().execute("UPDATE works SET candidates = ?2, meta = ?3, state = ?4 WHERE id = ?1", params![w.id, db::text(&candidates), meta.as_ref().map(db::text), if meta.is_some() { "set" } else { "asking" }])?;
+    }
+    Ok(())
+}
+
+/// Deletes the originals of a move. Only what was compared with every copy goes, and nothing goes
+/// when one of them differs. Returns a note about what stayed.
+pub async fn clear(app: &Arc<App>, item: &Item, root: &std::path::Path, works: &[(&WorkRow, Work, &Meta)]) -> Result<Option<String>> {
+    let source = app.library(item.from_library.context("no library")?)?;
+    let targets: Vec<Arc<dyn Library>> = app.db.deliveries(item.id)?.iter().map(|d| {
+        ensure!(d.state == "done", "Not every copy is there yet.");
+        app.library(d.library_id)
+    }).collect::<Result<_>>()?;
+    ensure!(!targets.is_empty(), "It went nowhere, so nothing was deleted.");
+    let (mut stayed, mut removed) = (vec![], vec![]);
+    for (_, work, meta) in works {
+        let mut copies: BTreeMap<String, Vec<Option<PathBuf>>> = BTreeMap::new();
+        for t in &targets {
+            for (from, to) in t.takes(work, meta, item.media)? {
+                copies.entry(from).or_default().push(to);
+            }
+        }
+        stayed.extend(work.files.iter().filter(|f| !copies.contains_key(&f.path)).map(|f| f.path.clone()));
+        let from = root.to_owned();
+        let gone = tokio::task::spawn_blocking(move || compared(&from, copies)).await??;
+        source.remove(work, &gone).await?;
+        removed.extend(gone);
+    }
+    if let Some(folder) = source.folder() {
+        stayed.extend(deliver::leftovers(folder, &removed));
+        stayed.sort();
+        stayed.dedup();
+        let paths: Vec<String> = removed.iter().map(|f| folder.join(f).display().to_string()).collect();
+        if let Err(e) = source.after(&paths).await {
+            warn!("item {}: {e:#}", item.id);
+        }
+    }
+    let more = if stayed.len() > 3 { format!(" and {} more", stayed.len() - 3) } else { String::new() };
+    Ok((!stayed.is_empty()).then(|| format!("Stayed behind, because no library takes it: {}{more}", stayed.iter().take(3).cloned().collect::<Vec<_>>().join(", "))))
+}
+
+/// Which originals may be deleted. Fails when a copy is missing or differs.
+fn compared(root: &std::path::Path, copies: BTreeMap<String, Vec<Option<PathBuf>>>) -> Result<Vec<String>> {
+    let mut out = vec![];
+    for (from, to) in copies {
+        let src = deliver::inside(root, &from)?;
+        // From an earlier try that got this far.
+        if !src.exists() && to.iter().flatten().all(|d| d.is_file()) {
+            continue;
+        }
+        let mut home = false;
+        for dst in to.iter().flatten() {
+            if deliver::same_file(&src, dst) {
+                home = true;
+            } else {
+                ensure!(deliver::same_bytes(&src, dst)?, "{} is not the same as the original.", dst.display());
+            }
+        }
+        // It already is where it should be, so there is no second copy to rely on.
+        if !home {
+            out.push(from);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn groups_copies() {
+        let m = |t: &str, a: &str| Meta { title: t.into(), authors: vec![a.into()], ..Meta::default() };
+        assert_eq!(group(Media::Book, &m("The Dark Forest", "Cixin Liu")), group(Media::Book, &m("Dark Forest", "Cixin Liu")));
+        assert_ne!(group(Media::Book, &m("Dune", "Frank Herbert")), group(Media::Book, &m("Dune", "Brian Herbert")));
+        assert_ne!(group(Media::Book, &m("Dune", "Frank Herbert")), group(Media::Audiobook, &m("Dune", "Frank Herbert")));
+        assert_eq!(group(Media::Comic, &m("Berserk", "A")), group(Media::Comic, &m("BERSERK", "B")));
+    }
+    #[test]
+    fn deletes_only_what_was_compared() {
+        let d = tempfile::tempdir().unwrap();
+        let p = |n: &str| d.path().join(n);
+        for (n, t) in [("a", "one"), ("a2", "one"), ("b", "two"), ("b2", "twO")] {
+            std::fs::write(p(n), t).unwrap();
+        }
+        let go = |v: &[(&str, &[&str])]| compared(d.path(), v.iter().map(|(f, t)| (f.to_string(), t.iter().map(|t| Some(p(t))).collect())).collect());
+        assert_eq!(go(&[("a", &["a2"])]).unwrap(), ["a"]);
+        assert!(go(&[("a", &["a2"]), ("b", &["b2"])]).is_err(), "one bad copy stops everything");
+        assert!(go(&[("a", &["nope"])]).is_err() && go(&[("a", &["a2", "nope"])]).is_err());
+        assert!(go(&[("a", &["a"])]).unwrap().is_empty(), "a file that is in place stays");
+        std::fs::hard_link(p("a"), p("link")).unwrap();
+        assert!(go(&[("a", &["link"])]).unwrap().is_empty());
+    }
+}

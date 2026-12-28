@@ -106,11 +106,14 @@ pub fn check_folder(folder: &Path) -> Result<()> {
 pub fn copy(root: &Path, library: &Path, plan: &Plan, replace: bool, progress: &Progress) -> Result<Vec<String>> {
     ensure!(library.is_dir(), "The folder {} does not exist, or Porterr can’t see it.", library.display());
     let mut todo = vec![];
+    let sources = plan.iter().map(|(from, _)| inside(root, from)).collect::<Result<Vec<_>>>()?;
     for (from, to) in plan {
         let (src, dst) = (inside(root, from)?, inside(library, to)?);
         let size = std::fs::metadata(&src).with_context(|| format!("Can’t read {}", src.display()))?.len();
         match std::fs::metadata(&dst) {
-            Ok(m) if m.is_file() && m.len() == size => progress(size),
+            Ok(m) if m.is_file() && m.len() == size && same_bytes(&src, &dst)? => progress(size),
+            // Sorting a library into its own folder must not write over what it has yet to copy.
+            Ok(m) if m.is_file() && sources.iter().any(|s| *s != src && same_file(s, &dst)) => bail!("{} is another file of the same work, so Porterr can’t write there. Rename it first.", dst.display()),
             Ok(m) if m.is_file() && replace => todo.push((src, dst)),
             Ok(m) if m.is_file() => bail!(Conflict(dst.display().to_string())),
             Ok(_) => bail!("There is a folder at {}, where a file should go.", dst.display()),
@@ -119,6 +122,9 @@ pub fn copy(root: &Path, library: &Path, plan: &Plan, replace: bool, progress: &
     }
     for (src, dst) in todo {
         let dir = dst.parent().context("no folder")?;
+        let _mine = Claim::on(&dst)?;
+        // Another work may have arrived there since the check above.
+        ensure!(replace || !dst.exists(), Conflict(dst.display().to_string()));
         std::fs::create_dir_all(dir).with_context(|| format!("Can’t create {}", dir.display()))?;
         // Under a hidden name until it is complete, so no app picks up half a file.
         let part = dir.join(format!(".{}.porterr", dst.file_name().unwrap_or_default().to_string_lossy()));
@@ -129,6 +135,114 @@ pub fn copy(root: &Path, library: &Path, plan: &Plan, replace: bool, progress: &
         }
     }
     Ok(plan.iter().map(|(_, to)| library.join(to).display().to_string()).collect())
+}
+
+/// Keeps two works from writing the same file at once.
+struct Claim(PathBuf);
+static CLAIMED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(vec![]);
+impl Claim {
+    fn on(p: &Path) -> Result<Claim> {
+        let mut all = CLAIMED.lock().unwrap_or_else(|e| e.into_inner());
+        ensure!(!all.iter().any(|x| x == p), Conflict(p.display().to_string()));
+        all.push(p.to_owned());
+        Ok(Claim(p.to_owned()))
+    }
+}
+impl Drop for Claim {
+    fn drop(&mut self) {
+        CLAIMED.lock().unwrap_or_else(|e| e.into_inner()).retain(|x| *x != self.0);
+    }
+}
+
+/// Whether two paths are one file, also through links and mounts.
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    matches!((std::fs::metadata(a), std::fs::metadata(b)), (Ok(a), Ok(b)) if (a.dev(), a.ino()) == (b.dev(), b.ino()))
+}
+
+pub fn same_bytes(a: &Path, b: &Path) -> Result<bool> {
+    let open = |p: &Path| std::fs::File::open(p).with_context(|| format!("Can’t read {}", p.display()));
+    let (mut a, mut b) = (open(a)?, open(b)?);
+    if a.metadata()?.len() != b.metadata()?.len() {
+        return Ok(false);
+    }
+    let (mut x, mut y) = (vec![0; 1 << 20], vec![0; 1 << 20]);
+    loop {
+        let n = a.read(&mut x)?;
+        if n == 0 {
+            return Ok(b.read(&mut y)? == 0);
+        }
+        if b.read_exact(&mut y[..n]).is_err() || x[..n] != y[..n] {
+            return Ok(false);
+        }
+    }
+}
+
+/// Every file below a folder, by relative path. Hidden files, NAS thumbnails and `skip` are left out.
+pub fn walk(root: &Path, skip: &[PathBuf]) -> Result<Vec<(String, u64)>> {
+    ensure!(root.is_dir(), "The folder {} does not exist, or Porterr can’t see it.", root.display());
+    let mut out = vec![];
+    let mut todo = vec![root.to_owned()];
+    while let Some(dir) = todo.pop() {
+        let list = match std::fs::read_dir(&dir) {
+            Ok(l) => l,
+            Err(e) if dir == root => return Err(anyhow::Error::from(e).context(format!("Porterr may not read {}", dir.display()))),
+            Err(e) => {
+                tracing::warn!("{} is left out: {e}", dir.display());
+                continue;
+            }
+        };
+        for e in list {
+            let e = e?;
+            let name = e.file_name();
+            if name.to_string_lossy().starts_with(['.', '@', '#']) {
+                continue;
+            }
+            let path = e.path();
+            // Links to folders are not followed, since they can go round in circles.
+            if e.file_type()?.is_dir() {
+                if !skip.contains(&path) {
+                    todo.push(path);
+                }
+            } else if let (Ok(m), Some(rel)) = (std::fs::metadata(&path), path.strip_prefix(root).ok().and_then(Path::to_str)) && m.is_file() {
+                out.push((rel.to_owned(), m.len()));
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// Deletes these files, then the folders that are empty because of it.
+pub fn clear(root: &Path, files: &[String]) -> Result<()> {
+    for f in files {
+        let path = inside(root, f)?;
+        match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(anyhow::Error::from(e).context(format!("Porterr may not delete {}", path.display()))),
+            _ => {}
+        }
+    }
+    for f in files {
+        let mut dir = inside(root, f)?;
+        // Fails, and stops, at the first folder that still holds something.
+        while dir.pop() && dir != root && std::fs::remove_dir(&dir).is_ok() {}
+    }
+    Ok(())
+}
+
+/// Covers and notes in folders that lost their last book when these files were deleted.
+pub fn leftovers(root: &Path, files: &[String]) -> Vec<String> {
+    let mut dirs: Vec<&str> = files.iter().map(|f| parent(f)).filter(|d| !d.is_empty()).collect();
+    dirs.sort_unstable();
+    dirs.dedup();
+    let mut out = vec![];
+    for d in dirs {
+        let Ok(left) = walk(&root.join(d), &[]) else { continue };
+        if media::guess_media(&left).is_none() {
+            out.extend(left.into_iter().map(|(f, _)| join(d, &f)));
+        }
+    }
+    out
 }
 
 fn copy_one(src: &Path, part: &Path, progress: &Progress) -> Result<()> {
@@ -176,6 +290,35 @@ mod tests {
         assert_eq!(go(&["b/Berserk v01.cbz", "b/Berserk v41.cbz"], Media::Comic, comic, t, &[]), ["Berserk/Berserk Vol.01.cbz", "Berserk/Berserk Vol.41.cbz"]);
     }
     #[test]
+    fn walks_and_clears() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        for f in ["a/b/1.epub", "a/b/2.epub", "a/keep.txt", "c/3.epub", ".x/4.epub", "@eaDir/5.epub", "other/6.epub"] {
+            std::fs::create_dir_all(r.join(f).parent().unwrap()).unwrap();
+            std::fs::write(r.join(f), f).unwrap();
+        }
+        let names: Vec<_> = walk(r, &[r.join("other")]).unwrap().into_iter().map(|f| f.0).collect();
+        assert_eq!(names, ["a/b/1.epub", "a/b/2.epub", "a/keep.txt", "c/3.epub"]);
+        clear(r, &["a/b/1.epub".into(), "a/b/2.epub".into(), "c/3.epub".into()]).unwrap();
+        assert_eq!(leftovers(r, &["a/b/1.epub".into(), "c/3.epub".into(), "other/x.epub".into()]), Vec::<String>::new());
+        std::fs::create_dir(r.join("c")).unwrap();
+        std::fs::write(r.join("c/metadata.opf"), "x").unwrap();
+        assert_eq!(leftovers(r, &["c/3.epub".into(), "other/x.epub".into()]), ["c/metadata.opf"]);
+        std::fs::remove_dir_all(r.join("c")).unwrap();
+        assert!(!r.join("a/b").exists() && r.join("a/keep.txt").exists() && !r.join("c").exists() && r.exists());
+        assert!(clear(r, &["../x".into()]).is_err() && walk(&r.join("nope"), &[]).is_err());
+    }
+    #[test]
+    fn never_overwrites_its_own_sources() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("1.cbz"), "one").unwrap();
+        std::fs::write(d.path().join("2.cbz"), "two").unwrap();
+        let chain = vec![("1.cbz".to_owned(), "2.cbz".to_owned()), ("2.cbz".to_owned(), "3.cbz".to_owned())];
+        assert!(copy(d.path(), d.path(), &chain, true, &quiet()).is_err());
+        assert_eq!(std::fs::read(d.path().join("2.cbz")).unwrap(), b"two");
+        assert!(same_file(&d.path().join("1.cbz"), &d.path().join("./1.cbz")));
+    }
+    #[test]
     fn copies_and_protects() {
         let d = tempfile::tempdir().unwrap();
         let (dl, lib) = (d.path().join("dl"), d.path().join("lib"));
@@ -194,6 +337,8 @@ mod tests {
         copy(&dl, &lib, &p, true, &quiet()).unwrap();
         assert_eq!(std::fs::read(lib.join("Dune/Dune.epub")).unwrap(), b"hello");
         assert!(copy(&dl, &lib, &vec![("../x".into(), "y".into())], false, &quiet()).is_err());
+        std::fs::write(lib.join("Dune/Dune.epub"), "jello").unwrap();
+        assert!(copy(&dl, &lib, &p, false, &quiet()).unwrap_err().is::<Conflict>(), "the same size is not the same file");
         assert_eq!(std::fs::read(dl.join("a.epub")).unwrap(), b"hello");
     }
 }

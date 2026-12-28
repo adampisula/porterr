@@ -8,6 +8,7 @@ import { For, Match, type ParentProps, Show, Switch, createEffect, createSignal 
 import { render } from 'solid-js/web';
 import { A, Route, Router, useLocation } from '@solidjs/router';
 import Clock from 'lucide-solid/icons/clock-3';
+import Books from 'lucide-solid/icons/library';
 import Inbox from 'lucide-solid/icons/inbox';
 import Plug from 'lucide-solid/icons/plug';
 import Plus from 'lucide-solid/icons/plus';
@@ -17,12 +18,14 @@ import { admin, api, loadMe, me, offline, state, toasts } from './api';
 import { ConnectionsPage } from './connections';
 import { HistoryPage } from './history';
 import { ItemPage } from './item';
+import { LibraryPage } from './library';
 import { QueuePage } from './queue';
 import { SettingsPage } from './settings';
 import { Logo, Note } from './ui';
 
 const tabs = [
   { href: '/', label: 'Queue', icon: Inbox, match: /^\/($|items)/, admin: false },
+  { href: '/library', label: 'Library', icon: Books, match: /^\/library/, admin: false },
   { href: '/history', label: 'History', icon: Clock, match: /^\/history/, admin: false },
   { href: '/connections', label: 'Connections', icon: Plug, match: /^\/connections/, admin: true },
   { href: '/settings', label: 'Settings', icon: Sliders, match: /^\/settings/, admin: false },
@@ -90,6 +93,7 @@ render(() => (
   <Router root={Shell}>
     <Route path="/" component={QueuePage} />
     <Route path="/items/:id" component={ItemPage} />
+    <Route path="/library" component={LibraryPage} />
     <Route path="/history" component={HistoryPage} />
     <Route path="/connections" component={ConnectionsPage} />
     <Route path="/settings" component={SettingsPage} />

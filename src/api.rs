@@ -27,6 +27,9 @@ pub struct App {
     pub db: db::Db,
     pub http: reqwest::Client,
     pub public_url: Option<String>,
+    /// Porterr's own folder.
+    pub data: std::path::PathBuf,
+    pub shelf: crate::shelf::Shelf,
     pub open: Mutex<HashMap<i64, Open>>,
     /// Items being worked on.
     pub running: Mutex<HashSet<i64>>,
@@ -41,8 +44,8 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(db: db::Db, http: reqwest::Client, public_url: Option<String>) -> Arc<App> {
-        Arc::new(App { db, http, public_url, open: Mutex::default(), running: Mutex::default(), replace: Mutex::default(), slots: Semaphore::new(2), wake: Notify::new(), login_failures: Mutex::default(), shares: Mutex::default(), events: broadcast::channel(32).0 })
+    pub fn new(db: db::Db, http: reqwest::Client, public_url: Option<String>, data: std::path::PathBuf) -> Arc<App> {
+        Arc::new(App { db, http, public_url, data, shelf: Default::default(), open: Mutex::default(), running: Mutex::default(), replace: Mutex::default(), slots: Semaphore::new(2), wake: Notify::new(), login_failures: Mutex::default(), shares: Mutex::default(), events: broadcast::channel(32).0 })
     }
     /// Tells open browsers to fetch again.
     pub fn changed(&self) {
@@ -116,6 +119,12 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/items/{id}/deliveries", post(deliver_also))
         .route("/api/works/{id}", put(decide))
         .route("/api/works/{id}/preview", post(preview))
+        .route("/api/shelf", get(shelf))
+        .route("/api/shelf/{id}", get(shelved))
+        .route("/api/shelf/read", post(read_shelf))
+        .route("/api/shelf/meta", put(name_shelved))
+        .route("/api/shelf/plan", post(plan_shelf))
+        .route("/api/shelf/send", post(send_shelf))
         .route("/api/search", post(search))
         .route("/api/types", get(types))
         .route("/api/connections", get(connections).post(create))
@@ -176,8 +185,8 @@ async fn state(State(app): State<Arc<App>>, _: User) -> Api<Json<Value>> {
     let mut items = app.db.items("state != 'done' ORDER BY id DESC", &[])?;
     items.extend(app.db.items("state = 'done' ORDER BY done_at DESC LIMIT 6", &[])?);
     let items = items.iter().map(|i| show(&app, i)).collect::<Result<Vec<_>>>()?;
-    let conns: Vec<_> = app.db.conns()?.iter().map(|c| json!({ "id": c.id, "kind": c.kind, "type": c.type_id, "name": c.name, "label": c.label, "media": c.media, "enabled": c.enabled, "error": c.error })).collect();
-    Ok(Json(json!({ "items": items, "connections": conns })))
+    let conns: Vec<_> = app.db.conns()?.iter().map(|c| json!({ "id": c.id, "kind": c.kind, "type": c.type_id, "name": c.name, "label": c.label, "media": c.media, "enabled": c.enabled, "receives": c.receives, "error": c.error })).collect();
+    Ok(Json(json!({ "items": items, "connections": conns, "shelf": app.shelf_state()? })))
 }
 
 #[derive(Deserialize)]
@@ -206,6 +215,7 @@ async fn remove(State(app): State<Arc<App>>, _: User, Path(id): Path<i64>) -> Ap
         return Err(busy());
     }
     app.db.lock().execute("DELETE FROM items WHERE id = ?1", [id])?;
+    let _ = std::fs::remove_dir_all(app.scratch(id));
     app.changed();
     Ok(Json(json!({ "ok": true })))
 }
@@ -266,6 +276,9 @@ async fn deliver_also(State(app): State<Arc<App>>, _: User, Path(id): Path<i64>,
     if app.is_running(id) {
         return Err(busy());
     }
+    if i.moves || i.from_library == Some(b.library_id) {
+        return Err(Error::bad("Send it from the Library page instead."));
+    }
     let l = app.db.active(Kind::Library, Some(i.media))?.into_iter().find(|l| l.id == b.library_id).ok_or_else(|| Error::bad(format!("This library doesn’t take {}s.", i.media.word())))?;
     app.db.lock().execute("INSERT OR IGNORE INTO deliveries (item_id, library_id, name, label) VALUES (?1, ?2, ?3, ?4)", params![id, l.id, l.name, l.label])?;
     if matches!(i.state.as_str(), "done" | "failed") {
@@ -294,7 +307,14 @@ async fn decide(State(app): State<Arc<App>>, _: User, Path(id): Path<i64>, Json(
     if app.is_running(item.id) {
         return Err(busy());
     }
+    if item.moves && item.state == "done" {
+        return Err(Error::bad("It was moved, so correct it on the Library page."));
+    }
     let meta = b.meta.map(tidy).transpose()?;
+    if let (Some(m), Some(on)) = (&meta, item.shelf_id) {
+        app.db.lock().execute("UPDATE shelf SET meta = ?2, state = 'set' WHERE id = ?1", params![on, db::text(m)])?;
+        app.shelf_changed();
+    }
     app.db.lock().execute("UPDATE works SET meta = ?2, state = ?3 WHERE id = ?1", params![id, meta.as_ref().map(db::text), if meta.is_some() { "set" } else { "skipped" }])?;
     // A new answer after delivering delivers again. The earlier copies stay, since only the user
     // can know whether an app or a person has changed them.
@@ -344,6 +364,55 @@ async fn search(State(app): State<Arc<App>>, _: User, Json(b): Json<Ask>) -> Api
     let said = Meta { title: b.title.trim().into(), authors: Some(b.author.trim().to_owned()).filter(|a| !a.is_empty()).into_iter().collect(), ..Meta::default() };
     let found = app.search(&Search { title: said.title.clone(), author: b.author.trim().into(), media: b.media }).await;
     Ok(Json(json!(crate::matcher::rank(found, None, &[said], b.media))))
+}
+
+// ---- what the libraries hold ----
+
+async fn shelf(State(app): State<Arc<App>>, _: User) -> Api<Json<Value>> {
+    let rows = app.db.shelf("1 ORDER BY shelf.id", &[])?;
+    Ok(Json(rows.iter().map(|r| json!({ "id": r.id, "library_id": r.library_id, "media": r.media, "group": crate::shelf::group(r.media, &r.meta), "title": r.meta.title, "author": r.meta.authors.join(", "), "series": r.meta.series, "number": r.meta.number, "cover": r.meta.cover, "size": r.size, "files": r.files.len(), "state": r.state })).collect()))
+}
+
+async fn shelved(State(app): State<Arc<App>>, _: User, Path(id): Path<i64>) -> Api<Json<Value>> {
+    let r = app.db.shelf("shelf.id = ?1", &[&id])?.pop().ok_or_else(missing)?;
+    let folder = app.library(r.library_id).ok().and_then(|l| l.folder().map(|f| f.display().to_string()));
+    let mut v = serde_json::to_value(&r).map_err(anyhow::Error::from)?;
+    v["folder"] = json!(folder);
+    Ok(Json(v))
+}
+
+/// Reads every library again, and looks up again what was unclear.
+async fn read_shelf(State(app): State<Arc<App>>, _: User) -> Api<Json<Value>> {
+    app.db.lock().execute("UPDATE shelf SET state = 'new' WHERE state = 'unsure'", [])?;
+    app.read_all();
+    app.changed();
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct Naming {
+    ids: Vec<i64>,
+    meta: Meta,
+}
+/// Says what something in a library is. Its files stay where they are.
+async fn name_shelved(State(app): State<Arc<App>>, _: User, Json(b): Json<Naming>) -> Api<Json<Value>> {
+    let meta = db::text(&tidy(b.meta)?);
+    for id in b.ids {
+        app.db.lock().execute("UPDATE shelf SET meta = ?2, state = 'set' WHERE id = ?1", params![id, meta])?;
+    }
+    app.shelf_changed();
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn plan_shelf(State(app): State<Arc<App>>, _: User, Json(o): Json<crate::shelf::Order>) -> Api<Json<Value>> {
+    Ok(Json(json!(crate::shelf::preview(&app, &o)?)))
+}
+
+async fn send_shelf(State(app): State<Arc<App>>, user: User, Json(o): Json<crate::shelf::Order>) -> Api<Json<Value>> {
+    if o.moves && (!user.admin || user.token.is_some()) {
+        return Err(Error::new(StatusCode::FORBIDDEN, "Moving deletes the originals, so only an admin can do it. You can copy instead."));
+    }
+    Ok(Json(crate::shelf::send(&app, &o, &user.who())?))
 }
 
 // ---- adding ----
@@ -466,7 +535,7 @@ async fn add_one(app: &Arc<App>, user: &User, g: &Given, media: Option<Media>, l
     if let Some(id) = known(app, &t)? {
         return Err(Error(StatusCode::CONFLICT, format!("“{}” is already in Porterr, as number {id}.", t.name)));
     }
-    let takes: Vec<Conn> = app.db.active(Kind::Library, Some(media))?.into_iter().filter(|l| libraries.is_none_or(|ids| ids.contains(&l.id))).collect();
+    let takes: Vec<Conn> = app.db.active(Kind::Library, Some(media))?.into_iter().filter(|l| libraries.map_or(l.receives, |ids| ids.contains(&l.id))).collect();
     if takes.is_empty() {
         return Err(Error::bad(if libraries.is_some() { format!("Choose at least one library that takes {}s.", media.word()) } else { format!("No library takes {}s yet. Add one under Connections.", media.word()) }));
     }
@@ -477,7 +546,7 @@ async fn add_one(app: &Arc<App>, user: &User, g: &Given, media: Option<Media>, l
         Given::Magnet(m) => Source::Magnet(m),
     };
     app.client(c.id).map_err(say)?.add(source, &t, media).await.map_err(|e| Error::new(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
-    let item = Item { id: 0, media, client_id: Some(c.id), hashes: t.hashes(), name: t.name.clone(), state: String::new(), progress: 0.0, size: t.files.iter().map(|f| f.1).sum(), eta: None, error: None, root: None, preset: None, added_by: user.who(), created_at: 0, seen_at: 0, done_at: None };
+    let item = Item { id: 0, media, client_id: Some(c.id), hashes: t.hashes(), name: t.name.clone(), state: String::new(), progress: 0.0, size: t.files.iter().map(|f| f.1).sum(), eta: None, error: None, root: None, preset: None, added_by: user.who(), created_at: 0, seen_at: 0, done_at: None, from_library: None, from_name: None, shelf_id: None, moves: false };
     let id = app.db.add_item(&item, &takes)?;
     tracing::info!("item {id}: {} added “{}”", item.added_by, t.name);
     Ok(json!({ "id": id, "name": t.name, "media": media }))
@@ -524,7 +593,7 @@ async fn types(_: User) -> Json<Value> {
 
 fn conn_view(c: &Conn) -> Result<Value> {
     let (settings, secrets) = c.settings.public(conn::type_of(&c.type_id)?);
-    Ok(json!({ "id": c.id, "kind": c.kind, "type": c.type_id, "name": c.name, "label": c.label, "enabled": c.enabled, "media": c.media, "settings": settings, "secrets": secrets, "error": c.error, "checked_at": c.checked_at }))
+    Ok(json!({ "id": c.id, "kind": c.kind, "type": c.type_id, "name": c.name, "label": c.label, "enabled": c.enabled, "receives": c.receives, "media": c.media, "settings": settings, "secrets": secrets, "error": c.error, "checked_at": c.checked_at }))
 }
 async fn connections(State(app): State<Arc<App>>, _: Admin) -> Api<Json<Value>> {
     Ok(Json(app.db.conns()?.iter().map(conn_view).collect::<Result<Vec<_>>>()?.into()))
@@ -543,6 +612,8 @@ struct Draft {
     label: String,
     #[serde(default = "yes")]
     enabled: bool,
+    #[serde(default = "yes")]
+    receives: bool,
     #[serde(default)]
     media: Vec<Media>,
     #[serde(default)]
@@ -574,7 +645,7 @@ impl Draft {
         let open = (t.open)(&settings, &app.http).map_err(say)?;
         let or = |s: String, d: &str| Some(s.trim().to_owned()).filter(|s| !s.is_empty()).unwrap_or(d.to_owned());
         let label: String = or(self.label, t.label).to_uppercase().chars().filter(|c| c.is_alphanumeric()).take(4).collect();
-        let c = Conn { id: self.id, kind: t.kind, type_id: self.type_id, name: or(self.name, t.name).chars().take(60).collect(), label: or(label, t.label), enabled: self.enabled, media, settings, error: None, checked_at: None };
+        let c = Conn { id: self.id, kind: t.kind, type_id: self.type_id, name: or(self.name, t.name).chars().take(60).collect(), label: or(label, t.label), enabled: self.enabled, receives: self.receives, media, settings, error: None, checked_at: None };
         Ok((c, open))
     }
 }
@@ -603,6 +674,10 @@ async fn save(app: Arc<App>, b: Draft) -> Api<Json<Value>> {
             a.changed();
         });
     }
+    if c.kind == Kind::Library {
+        app.read_all();
+        app.shelf_changed();
+    }
     app.changed();
     app.wake.notify_one();
     Ok(Json(conn_view(&app.db.conn(id)?.context("just saved")?)?))
@@ -621,6 +696,7 @@ async fn disconnect(State(app): State<Arc<App>>, _: Admin, Path(id): Path<i64>) 
         let mut c = app.db.lock();
         let t = c.transaction()?;
         t.execute("DELETE FROM connections WHERE id = ?1", [id])?;
+        t.execute("DELETE FROM shelf WHERE library_id = ?1", [id])?;
         // What it already has stays in the history. What it was still to get is dropped, and items
         // that only waited for it are finished.
         t.execute("DELETE FROM deliveries WHERE library_id = ?1 AND state != 'done'", [id])?;
@@ -628,6 +704,7 @@ async fn disconnect(State(app): State<Arc<App>>, _: Admin, Path(id): Path<i64>) 
         t.commit()?;
     }
     app.open.lock().unwrap().remove(&id);
-    app.changed();
+    app.read_all();
+    app.shelf_changed();
     Ok(Json(json!({ "ok": true })))
 }

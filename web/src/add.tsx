@@ -30,7 +30,7 @@ async function take(from: From[]) {
       if (rows.some((r) => r.name === info.name && r.size === info.size)) continue;
       // With a single type in use there is nothing to ask.
       const used = medias.filter((m) => libraries(m).length);
-      setRows(rows.length, { ...info, from: f, media: info.media ?? (used.length === 1 ? used[0] : null), skip: [] });
+      setRows(rows.length, { ...info, from: f, media: info.media ?? (used.length === 1 ? used[0] : null), skip: state()?.connections.filter((c) => !c.receives).map((c) => c.id) ?? [] });
     } catch (e) { setError((e as Error).message); }
   }
 }

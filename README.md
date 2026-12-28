@@ -41,6 +41,9 @@ books and one for comics.
 
 **Tandem** takes uploads instead of a folder. It needs an admin's token and accepts up to 200 MB per book.
 
+**Old folders.** Add one as a plain folder and turn off "Send new downloads here". It then shows up in the
+library, and new torrents leave it alone.
+
 ### Layouts
 
 Each library has a layout per type, such as `{author}/[{series}/][{number} - ]{title}/{file}.{ext}`.
@@ -55,6 +58,25 @@ Porterr delivers without asking when two sources agree: the file's tags, the tor
 Otherwise the item waits under "Needs you" with the likely matches and the exact paths each would lead to.
 A file that is already there with other contents is never overwritten unless you say so.
 
+## What you already have
+
+The Library page shows everything that is in your connected libraries, one row per title with a stub for each
+library that has it. Folders are read from disk, so an app's folder shows what is in it with or without a key.
+Reading changes nothing. Porterr looks up what each title is, and you can correct it.
+
+Select titles and choose **Copy or move**. You see the exact paths before anything happens.
+
+- **Copy** leaves the originals. A library that has the title already is left out.
+- **Move** deletes an original only when every copy is there and has been compared with it, byte by byte. If one
+  differs or a file is in the way, nothing is deleted and Porterr says why. Only admins can move.
+- Files no library takes stay where they are, such as a `.mobi` when Kavita takes `epub, pdf`, or Calibre's
+  covers and `metadata.opf`. Porterr lists them.
+- Moving a title into the library it is in renames its files to that library's layout.
+
+Audiobookshelf lists moved books as missing until you remove them there. Tandem only hands out files for a user
+name and password, so add those to its connection to copy from it. Moving a book out of Tandem also deletes the
+audio and reading positions it has for it.
+
 ## From a phone
 
 Install the page from Chrome's menu, then share a .torrent file or magnet link to Porterr. This needs HTTPS
@@ -62,8 +84,8 @@ with a certificate the phone trusts.
 
 ## From scripts
 
-Create a token under Settings. Tokens can add torrents and answer questions, but can't change connections,
-users or tokens.
+Create a token under Settings. Tokens can add torrents, answer questions and copy between libraries, but can't
+move, or change connections, users or tokens.
 
 ```bash
 curl -H "Authorization: Bearer $PORTERR_TOKEN" -F file=@book.torrent -F media=book https://porterr.example/api/items

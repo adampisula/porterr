@@ -13,7 +13,7 @@ export function ItemPage() {
   const [editing, setEditing] = createSignal<Work | 'preset' | null>(null);
   const [choice, setChoice] = createSignal<Meta | null>(null);
 
-  const others = (i: Item) => state()?.connections.filter((c) => c.kind === 'library' && c.enabled && c.media.includes(i.media) && !i.deliveries.some((d) => d.library_id === c.id)) ?? [];
+  const others = (i: Item) => i.moves ? [] : state()?.connections.filter((c) => c.kind === 'library' && c.enabled && c.id !== i.from_library && c.media.includes(i.media) && !i.deliveries.some((d) => d.library_id === c.id)) ?? [];
   const retry = (i: Item, replace?: number) => act(() => api('POST', `/api/items/${i.id}/retry`, { replace }));
   const save = async () => {
     const e = editing()!, i = item.latest!;
@@ -34,8 +34,10 @@ export function ItemPage() {
               <h1 class="wrap">{i().title}</h1>
               <p class="muted">{i().author || mediaName[i().media]}</p>
               <p classList={{ bad: i().state === 'failed' || i().state === 'gone' }}>{i().state === 'done' ? `Delivered ${status(i())}` : status(i())}</p>
+              <Show when={i().from_name}><p class="muted">{i().moves ? 'Moved' : 'Copied'} from {i().from_name}</p></Show>
             </div>
           </div>
+          <Show when={i().state === 'done' && i().error}><Note>{i().error}</Note></Show>
           <Show when={i().state === 'review' && !i().running}><Ask item={i()} /></Show>
           <Show when={(i().state === 'failed' || i().state === 'gone') && !i().running}>
             <p class="row"><button class="btn btn-need" onClick={() => retry(i())}>Try again</button></p>
@@ -69,7 +71,7 @@ export function ItemPage() {
                   <li>
                     <div class="line">
                       <div><b class="wrap">{w.meta?.title ?? w.name}</b><p class="sub">{w.state === 'asking' ? 'Needs an answer' : w.state === 'skipped' ? 'Left out' : [w.meta!.authors.join(', '), w.meta!.series && `${w.meta!.series} ${w.meta!.number}`.trim(), w.meta!.year].filter(Boolean).join(' · ')}</p></div>
-                      <Show when={w.state !== 'asking' && ['done', 'failed', 'review'].includes(i().state) && !i().running}><button class="btn end" onClick={() => { setChoice(w.meta); setEditing(w); }}>Correct<span class="sr"> {w.meta?.title ?? w.name}</span></button></Show>
+                      <Show when={w.state !== 'asking' && !(i().moves && i().state === 'done') && ['done', 'failed', 'review'].includes(i().state) && !i().running}><button class="btn end" onClick={() => { setChoice(w.meta); setEditing(w); }}>Correct<span class="sr"> {w.meta?.title ?? w.name}</span></button></Show>
                     </div>
                     <details><summary>{plural(w.files.length, 'file')}, {bytes(w.files.reduce((n, f) => n + f.size, 0))}</summary><ul class="files"><For each={w.files}>{(f) => <li class="wrap">{f.path}</li>}</For></ul></details>
                   </li>
@@ -83,7 +85,7 @@ export function ItemPage() {
             <button class="btn btn-quiet bad" disabled={i().running} onClick={() => setRemoving(true)}>Remove from Porterr</button>
           </section>
 
-          <Dialog open={removing()} onClose={() => setRemoving(false)} title="Remove from Porterr?" lead="Only Porterr forgets it. The torrent keeps seeding, and files that were delivered stay in your libraries."
+          <Dialog open={removing()} onClose={() => setRemoving(false)} title="Remove from Porterr?" lead={i().from_name ? 'Only Porterr forgets it. No files are changed.' : 'Only Porterr forgets it. The torrent keeps seeding, and files that were delivered stay in your libraries.'}
             onSubmit={async () => { setRemoving(false); if (await act(() => api('DELETE', `/api/items/${i().id}`))) go('/'); }}
             actions={<><button type="button" class="btn" onClick={() => setRemoving(false)}>Cancel</button><button class="btn btn-main">Remove</button></>} />
           <Dialog open={!!editing()} onClose={() => setEditing(null)} title={editing() === 'preset' ? `Which ${i().media} is this?` : 'Correct the details'} onSubmit={save}

@@ -7,6 +7,7 @@ mod engine;
 mod layout;
 mod matcher;
 mod media;
+mod shelf;
 mod torrent;
 
 use anyhow::{Context, Result, bail};
@@ -70,14 +71,15 @@ async fn main() -> Result<()> {
             std::fs::create_dir_all(&data).with_context(|| format!("can't create {}", data.display()))?;
             let file = data.join("porterr.db");
             let db = db::Db::open(&file).with_context(|| format!("can't open {}. Does the folder belong to the user Porterr runs as?", file.display()))?;
-            let app = api::App::new(db, http_client()?, env("PORTERR_PUBLIC_URL").map(|u| u.trim_end_matches('/').to_owned()));
+            let app = api::App::new(db, http_client()?, env("PORTERR_PUBLIC_URL").map(|u| u.trim_end_matches('/').to_owned()), data);
             let listener = tokio::net::TcpListener::bind(&listen).await.with_context(|| format!("can't listen on {listen}"))?;
             info!("Porterr {VERSION} listens on {listen}");
             let router = api::router(app.clone());
             // Browsers hold the event stream open forever, so stopping does not wait for them.
             tokio::select! {
                 r = async { axum::serve(listener, router).await } => r?,
-                () = engine::run(app) => {}
+                () = engine::run(app.clone()) => {}
+                () = shelf::run(app) => {}
                 () = stopped() => info!("stopping"),
             }
             Ok(())

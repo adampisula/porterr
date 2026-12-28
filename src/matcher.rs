@@ -31,11 +31,20 @@ fn alike(a: &str, b: &str) -> f64 {
     strsim::normalized_levenshtein(&a, &b).max(strsim::normalized_levenshtein(&sorted(&a), &sorted(&b)))
 }
 
-/// Subtitles and leading articles are often left out, which costs little.
+/// Leading articles, subtitles and the series in front of a title are often left out, which costs little.
 fn titles(a: &str, b: &str) -> f64 {
-    let head = |s: &str| s.split(": ").next().unwrap_or(s).to_owned();
+    // “Part 1” and “Part 2” look alike and are not.
+    let digits = |s: &str| plain(s).split(' ').filter(|w| w.bytes().all(|c| c.is_ascii_digit())).map(str::to_owned).collect::<Vec<_>>();
     let bare = |s: &str| ["the ", "a ", "an "].iter().find_map(|x| plain(s).strip_prefix(x).map(str::to_owned)).unwrap_or_else(|| plain(s));
-    alike(a, b).max(alike(&bare(a), &bare(b)) * 0.99).max(alike(&head(a), &head(b)) * 0.96)
+    let whole = alike(a, b).max(alike(&bare(a), &bare(b)) * 0.99);
+    // Only when one of them has two parts: “Dune: X” and “Dune: Y” are different books.
+    let part = |long: &str, short: &str| long.split_once(": ").map_or(0.0, |(head, tail)| (alike(&bare(head), &bare(short)) * 0.96).max(alike(&bare(tail), &bare(short)) * 0.94));
+    let score = match (a.contains(": "), b.contains(": ")) {
+        (true, false) => whole.max(part(a, b)),
+        (false, true) => whole.max(part(b, a)),
+        _ => whole,
+    };
+    if digits(a) == digits(b) || score > 0.93 && whole < score { score } else { score.min(0.6) }
 }
 
 fn authors(a: &[String], b: &[String]) -> f64 {
@@ -60,7 +69,39 @@ fn fit(found: &Meta, said: &Meta, media: Media) -> (f64, f64) {
         (None, Media::Comic) => title * 0.95,
         (None, _) => title * 0.75,
     };
-    (score, title)
+    // “Ready Player One” and “Ready Player Two” share an author and most letters.
+    (if title < 0.9 { score.min(0.85) } else { score }, title)
+}
+
+/// Lookups add the series or the edition to a title, sometimes cut off: “House Atreides (Dune”.
+fn tidy_title(m: &mut Meta, media: Media) {
+    if media != Media::Comic && let Some((t, _)) = m.title.split_once(" (").filter(|(t, _)| !plain(t).is_empty()) {
+        m.title = t.trim().to_owned();
+    }
+    m.title = m.title.split_whitespace().collect::<Vec<_>>().join(" ").replace(" : ", ": ");
+}
+
+/// Takes from the file what an agreeing lookup doesn't know, and the title as the file writes it.
+fn enrich(m: &mut Meta, tags: &Meta) {
+    if titles(&m.title, &tags.title) < 0.93 || !tags.authors.is_empty() && authors(&m.authors, &tags.authors) < 0.85 {
+        return;
+    }
+    let shouting = tags.title.to_uppercase() == tags.title || tags.title.to_lowercase() == tags.title;
+    if !shouting {
+        m.title = tags.title.clone();
+    }
+    if m.series.is_empty() {
+        (m.series, m.number) = (tags.series.clone(), tags.number.clone());
+    }
+    for (to, from) in [(&mut m.year, &tags.year), (&mut m.narrator, &tags.narrator), (&mut m.isbn, &tags.isbn)] {
+        if to.is_empty() {
+            *to = from.clone();
+        }
+    }
+    // An edition is in the language of its file, whatever the lookup found.
+    if !tags.language.is_empty() {
+        m.language = tags.language.clone();
+    }
 }
 
 fn best(found: &Meta, said: &[&Meta], media: Media) -> (f64, f64) {
@@ -83,8 +124,12 @@ pub fn rank(found: Vec<(String, Meta)>, tags: Option<&Meta>, names: &[Meta], med
     let mut out: Vec<Candidate> = found
         .into_iter()
         .filter(|(_, m)| !plain(&m.title).is_empty())
-        .map(|(source, meta)| {
+        .map(|(source, mut meta)| {
+            tidy_title(&mut meta, media);
             let (score, title) = best(&meta, &said, media);
+            if let Some(t) = tags {
+                enrich(&mut meta, t);
+            }
             Candidate { why: why(score, title, media).into(), meta, source, score }
         })
         .collect();
@@ -161,6 +206,22 @@ mod tests {
         let found = [m("Berserk", "Kentarou Miura"), m("Berserk of Gluttony", "Isshiki")];
         assert_eq!(ask("Berserk", None, &found, Media::Comic).1.unwrap(), "Berserk");
         assert!(ask("The Boys", None, &[m("Boys Over Flowers", "Kamio")], Media::Comic).1.is_none());
+    }
+    #[test]
+    fn tells_a_series_apart() {
+        let by = |t: &str| m(t, "Ernest Cline");
+        assert!(ask("Ernest Cline - Ready Player One", None, &[by("Ready Player Two")], Media::Book).1.is_none());
+        assert!(ask("Ernest Cline - Ready Player One", None, &[by("Ready Player Two"), by("Ready Player One")], Media::Book).1.is_some());
+        assert!(ask("Ernest Cline - Tales Part 1", None, &[by("Tales Part 2")], Media::Book).1.is_none());
+        assert!(ask("x", Some(by("Dune: House Harkonnen")), &[by("Dune: House Atreides")], Media::Book).1.is_none());
+        assert_eq!(ask("House Atreides - Ernest Cline", None, &[by("Dune: House Atreides")], Media::Book).1.unwrap(), "Dune: House Atreides");
+    }
+    #[test]
+    fn keeps_what_the_file_knows() {
+        let tags = Meta { series: "Dune".into(), number: "4".into(), ..m("The Winds of Dune", "Brian Herbert") };
+        let (c, s) = ask("The Winds of Dune - Brian Herbert", Some(tags), &[m("The winds of dune (Dune", "Brian Herbert")], Media::Book);
+        assert_eq!((s.as_deref(), c[0].source.as_str(), c[0].meta.series.as_str(), c[0].meta.number.as_str()), (Some("The Winds of Dune"), "L", "Dune", "4"));
+        assert_eq!(c.len(), 1);
     }
     #[test]
     fn knows_namesakes() {

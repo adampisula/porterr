@@ -12,7 +12,7 @@ const groups: { kind: Kind; title: string; add: string; one: string; about: stri
   { kind: 'lookup', title: 'Lookups', add: 'Add lookup', one: 'a lookup', about: 'Asked what a book is. More of them means fewer questions for you.' },
   { kind: 'notifier', title: 'Notifications', add: 'Add notification', one: 'a notification', about: 'Told when something needs you.' },
 ];
-type Draft = { id: number; type: string; name: string; label: string; enabled: boolean; media: Media[]; settings: Record<string, string | boolean>; secrets: string[] };
+type Draft = { id: number; type: string; name: string; label: string; enabled: boolean; receives: boolean; media: Media[]; settings: Record<string, string | boolean>; secrets: string[] };
 
 export function ConnectionsPage() {
   const [types] = createResource(() => api<ConnType[]>('GET', '/api/types'));
@@ -23,7 +23,7 @@ export function ConnectionsPage() {
   const [query, setQuery] = useSearchParams<{ add?: Kind }>();
   const type = (id?: string) => types.latest?.find((t) => t.id === id);
 
-  const fresh = (t: ConnType) => setDraft('d', { id: 0, type: t.id, name: t.name, label: '', enabled: true, media: [...t.media], settings: Object.fromEntries(t.fields.map((f) => [f.key, f.input === 'toggle' ? f.default === 'true' : f.default])), secrets: [] });
+  const fresh = (t: ConnType) => setDraft('d', { id: 0, type: t.id, name: t.name, label: '', enabled: true, receives: true, media: [...t.media], settings: Object.fromEntries(t.fields.map((f) => [f.key, f.input === 'toggle' ? f.default === 'true' : f.default])), secrets: [] });
   const add = (kind: Kind) => { setAdding(kind); const first = types.latest?.find((t) => t.kind === kind); if (first) fresh(first); };
   const edit = (c: Conn) => { setAdding(null); setDraft('d', { ...structuredClone(unwrap(c)), settings: { ...c.settings } }); };
   createEffect(() => { if (query.add && types()) { add(query.add); setQuery({ add: undefined }, { replace: true }); } });
@@ -43,7 +43,7 @@ export function ConnectionsPage() {
                     <Show when={g.kind === 'library'}><span class="code" aria-hidden="true">{c.label}</span></Show>
                     <div>
                       <button class="cover-btn" onClick={() => edit(c)}><b>{c.name}</b></button>
-                      <p class="sub">{[c.name !== type(c.type)?.name && type(c.type)?.name, c.media.map((m) => mediaPlural[m]).join(', ')].filter(Boolean).join(' · ') || type(c.type)?.about}</p>
+                      <p class="sub">{[c.name !== type(c.type)?.name && type(c.type)?.name, c.media.map((m) => mediaPlural[m]).join(', '), g.kind === 'library' && !c.receives && 'No new downloads'].filter(Boolean).join(' · ') || type(c.type)?.about}</p>
                       <Show when={c.enabled && c.error}><p class="bad wrap">{c.error}</p></Show>
                     </div>
                     <span class="end sub" classList={{ good: c.enabled && !c.error && !!c.checked_at, bad: c.enabled && !!c.error }}>{!c.enabled ? 'Off' : c.error ? 'Not working' : c.checked_at ? 'Connected' : 'Not used yet'}</span>
@@ -118,6 +118,7 @@ function Form(p: { type: ConnType; d: Draft; set: (d: Partial<Draft>) => void; p
         </details>
       </Show>
       <div class="checks column"><For each={shown().filter((f) => f.input === 'toggle')}>{(f) => <label class="check"><input type="checkbox" checked={!!p.d.settings[f.key]} onChange={(e) => p.put(f.key, e.currentTarget.checked)} />{f.label}</label>}</For></div>
+      <Show when={p.type.kind === 'library'}><div class="field"><label class="check"><input type="checkbox" checked={p.d.receives} onChange={(e) => p.set({ receives: e.currentTarget.checked })} />Send new downloads here</label><small>Turn this off for a folder you only want to sort, or take things from</small></div></Show>
       <Show when={p.d.id}><label class="check"><input type="checkbox" checked={p.d.enabled} onChange={(e) => p.set({ enabled: e.currentTarget.checked })} />Use this connection</label></Show>
       <div class="acts">
       <Show when={said()}>{(s) => <p class={s().ok ? 'good' : 'bad'} role="status">{s().text}</p>}</Show>

@@ -17,13 +17,17 @@ export type Item = {
   state: 'downloading' | 'gone' | 'checking' | 'review' | 'delivering' | 'done' | 'failed';
   progress: number; size: number; eta: number | null; error: string | null; preset: Meta | null;
   added_by: string; created_at: number; done_at: number | null; works: Work[]; deliveries: Delivery[];
+  from_library: number | null; from_name: string | null; moves: boolean;
 };
+/** A title in a library, short for the list and in full. */
+export type Shelved = { id: number; library_id: number; media: Media; group: string; title: string; author: string; series: string; number: string; cover: string; size: number; files: number; state: 'new' | 'sure' | 'unsure' | 'set' };
+export type ShelvedFull = { id: number; library_id: number; media: Media; name: string; files: { path: string; size: number }[]; size: number; meta: Meta; candidates: Candidate[]; state: Shelved['state']; folder: string | null };
 export type Kind = 'client' | 'library' | 'lookup' | 'notifier';
-export type ConnInfo = { id: number; kind: Kind; type: string; name: string; label: string; media: Media[]; enabled: boolean; error: string | null };
+export type ConnInfo = { id: number; kind: Kind; type: string; name: string; label: string; media: Media[]; enabled: boolean; receives: boolean; error: string | null };
 export type Conn = ConnInfo & { settings: Record<string, string | boolean>; secrets: string[]; checked_at: number | null };
 export type Field = { key: string; label: string; input: 'text' | 'url' | 'secret' | 'toggle' | 'layout'; hint: string; default: string; required: boolean; media: Media | null };
 export type ConnType = { id: string; kind: Kind; name: string; label: string; about: string; media: Media[]; fields: Field[] };
-export type State = { items: Item[]; connections: ConnInfo[] };
+export type State = { items: Item[]; connections: ConnInfo[]; shelf: { version: number; reading: number[]; left: number; errors: Record<string, string> } };
 export type Me = { setup: boolean; user: { id: number; name: string; admin: boolean } | null; version: string };
 export type Inspected = { name: string; size?: number; files?: number; media?: Media | null; known?: number | null; error?: string };
 
@@ -142,9 +146,9 @@ function left(s: number) {
 export function status(i: Item): string {
   switch (i.state) {
     case 'downloading': return i.error ?? (i.eta ? `${percent(i.progress)}, ${left(i.eta)}` : i.progress > 0 ? `${percent(i.progress)}, waiting for peers` : 'Waiting to start');
-    case 'checking': return 'Working out what it is';
+    case 'checking': return i.works.some((w) => w.state === 'set') ? 'Waiting for its turn' : 'Working out what it is';
     case 'review': return i.running ? 'Working on it' : 'Needs an answer';
-    case 'delivering': { const d = i.deliveries.find((d) => d.state === 'copying'); return d ? `Copying to ${d.name}` : 'Copying'; }
+    case 'delivering': { const d = i.deliveries.find((d) => d.state === 'copying'); return d ? `Copying to ${d.name}` : i.moves ? 'Comparing the copies' : 'Copying'; }
     case 'done': return i.works.length && i.works.every((w) => w.state === 'skipped') ? 'Left out' : i.done_at ? ago(i.done_at) : 'Delivered';
     case 'gone': return i.error ?? 'No longer in the download client';
     case 'failed': return i.error ?? i.deliveries.find((d) => d.state === 'failed')?.error ?? 'Failed';

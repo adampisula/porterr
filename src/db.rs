@@ -27,6 +27,18 @@ CREATE TABLE deliveries (
   UNIQUE (item_id, library_id));
 ";
 
+/// Libraries as they are: what each holds already, and works that go from one to another.
+const SCHEMA_2: &str = "
+ALTER TABLE connections ADD COLUMN receives INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE items ADD COLUMN from_library INTEGER;
+ALTER TABLE items ADD COLUMN from_name TEXT;
+ALTER TABLE items ADD COLUMN shelf_id INTEGER;
+ALTER TABLE items ADD COLUMN moves INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE shelf (
+  id INTEGER PRIMARY KEY, library_id INTEGER NOT NULL, media TEXT NOT NULL, key TEXT NOT NULL, name TEXT NOT NULL, files TEXT NOT NULL, size INTEGER NOT NULL,
+  meta TEXT NOT NULL, candidates TEXT NOT NULL DEFAULT '[]', state TEXT NOT NULL, gone_at INTEGER, UNIQUE (library_id, media, key));
+";
+
 pub struct Db(Mutex<Connection>);
 
 /// Tokens and sessions are random, so a plain hash protects them.
@@ -42,6 +54,8 @@ pub struct Conn {
     pub name: String,
     pub label: String,
     pub enabled: bool,
+    /// Whether a library gets new downloads without being picked.
+    pub receives: bool,
     pub media: Vec<Media>,
     pub settings: Settings,
     pub error: Option<String>,
@@ -69,6 +83,28 @@ pub struct Item {
     #[serde(skip)]
     pub seen_at: i64,
     pub done_at: Option<i64>,
+    /// The library it comes from, when it is not a download.
+    pub from_library: Option<i64>,
+    pub from_name: Option<String>,
+    #[serde(skip)]
+    pub shelf_id: Option<i64>,
+    /// Whether the originals are deleted once every copy is there.
+    pub moves: bool,
+}
+
+/// Something a library holds.
+#[derive(Debug, Clone, Serialize)]
+pub struct ShelfRow {
+    pub id: i64,
+    pub library_id: i64,
+    pub media: Media,
+    pub name: String,
+    pub files: Vec<WorkFile>,
+    pub size: u64,
+    pub meta: Meta,
+    pub candidates: Vec<Candidate>,
+    /// new (not looked up yet), sure, unsure, or set by a person, a delivery or the app.
+    pub state: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -78,7 +114,7 @@ pub struct WorkRow {
     pub files: Vec<WorkFile>,
     pub candidates: Vec<Candidate>,
     pub meta: Option<Meta>,
-    /// asking, set or skipped.
+    /// asking, set or skipped. "unknown" until a work from a library has been looked up.
     pub state: String,
 }
 
@@ -113,6 +149,7 @@ fn conn_row(r: &Row) -> rusqlite::Result<Conn> {
         name: r.get("name")?,
         label: r.get("label")?,
         enabled: r.get("enabled")?,
+        receives: r.get("receives")?,
         media: json(r.get("media")?),
         settings: Settings(json(r.get("settings")?)),
         error: r.get("error")?,
@@ -137,10 +174,17 @@ fn item_row(r: &Row) -> rusqlite::Result<Item> {
         created_at: r.get("created_at")?,
         seen_at: r.get("seen_at")?,
         done_at: r.get("done_at")?,
+        from_library: r.get("from_library")?,
+        from_name: r.get("from_name")?,
+        shelf_id: r.get("shelf_id")?,
+        moves: r.get("moves")?,
     })
 }
 fn work_row(r: &Row) -> rusqlite::Result<WorkRow> {
     Ok(WorkRow { id: r.get("id")?, name: r.get("name")?, files: json(r.get("files")?), candidates: json(r.get("candidates")?), meta: r.get::<_, Option<String>>("meta")?.and_then(|s| serde_json::from_str(&s).ok()), state: r.get("state")? })
+}
+fn shelf_row(r: &Row) -> rusqlite::Result<ShelfRow> {
+    Ok(ShelfRow { id: r.get("id")?, library_id: r.get("library_id")?, media: Media::parse(&r.get::<_, String>("media")?).unwrap_or(Media::Book), name: r.get("name")?, files: json(r.get("files")?), size: r.get::<_, i64>("size")? as u64, meta: json(r.get("meta")?), candidates: json(r.get("candidates")?), state: r.get("state")? })
 }
 fn delivery_row(r: &Row) -> rusqlite::Result<DeliveryRow> {
     Ok(DeliveryRow { id: r.get("id")?, library_id: r.get("library_id")?, name: r.get("name")?, label: r.get("label")?, state: r.get("state")?, progress: r.get("progress")?, paths: json(r.get("paths")?), error: r.get("error")?, conflict: r.get("conflict")?, done_at: r.get("done_at")? })
@@ -153,6 +197,13 @@ impl Db {
         let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version == 0 {
             c.execute_batch(&format!("BEGIN; {SCHEMA} PRAGMA user_version = 1; COMMIT;"))?;
+        }
+        if version < 2 {
+            let before = path.with_extension("v1.db");
+            if version == 1 && !before.exists() {
+                c.execute("VACUUM INTO ?1", [before.display().to_string()])?;
+            }
+            c.execute_batch(&format!("BEGIN; {SCHEMA_2} PRAGMA user_version = 2; COMMIT;"))?;
         }
         Ok(Db(Mutex::new(c)))
     }
@@ -182,10 +233,10 @@ impl Db {
         let db = self.lock();
         let kind = conn::type_of(&c.type_id)?.kind.word();
         if c.id == 0 {
-            db.execute("INSERT INTO connections (kind, type, name, label, enabled, media, settings) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)", params![kind, c.type_id, c.name, c.label, c.enabled, text(&c.media), text(&c.settings.0)])?;
+            db.execute("INSERT INTO connections (kind, type, name, label, enabled, media, settings, receives) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)", params![kind, c.type_id, c.name, c.label, c.enabled, text(&c.media), text(&c.settings.0), c.receives])?;
             return Ok(db.last_insert_rowid());
         }
-        db.execute("UPDATE connections SET name = ?2, label = ?3, enabled = ?4, media = ?5, settings = ?6, error = NULL WHERE id = ?1", params![c.id, c.name, c.label, c.enabled, text(&c.media), text(&c.settings.0)])?;
+        db.execute("UPDATE connections SET name = ?2, label = ?3, enabled = ?4, media = ?5, settings = ?6, receives = ?7, error = NULL WHERE id = ?1", params![c.id, c.name, c.label, c.enabled, text(&c.media), text(&c.settings.0), c.receives])?;
         db.execute("UPDATE deliveries SET name = ?2, label = ?3 WHERE library_id = ?1", params![c.id, c.name, c.label])?;
         Ok(c.id)
     }
@@ -223,6 +274,12 @@ impl Db {
         let done = (state == "done").then(crate::now);
         self.lock().execute("UPDATE items SET state = ?2, error = ?3, done_at = ?4, eta = NULL WHERE id = ?1", params![id, state, error, done])?;
         Ok(())
+    }
+
+    // ---- what libraries hold ----
+
+    pub fn shelf(&self, filter: &str, args: &[&dyn rusqlite::ToSql]) -> Result<Vec<ShelfRow>> {
+        self.all(&format!("SELECT shelf.* FROM shelf JOIN connections c ON c.id = library_id AND c.enabled WHERE gone_at IS NULL AND {filter}"), args, shelf_row)
     }
 
     pub fn works(&self, item: i64) -> Result<Vec<WorkRow>> {

@@ -43,7 +43,7 @@ def epub(title, author):
 
 class Fake(BaseHTTPRequestHandler):
     """qBittorrent, Audiobookshelf, Kavita, Stump, Tandem and ntfy at once."""
-    torrents, seen, down, tandem_ok, logins = {}, [], False, False, 0
+    torrents, seen, down, tandem_ok, logins, books = {}, [], False, False, 0, {}
 
     def log_message(self, *a): pass
 
@@ -86,13 +86,17 @@ class Fake(BaseHTTPRequestHandler):
         if p == "/api/libraries": return self.answer(200, {"libraries": [{"id": "l1", "name": "Audiobooks"}, {"id": "l2", "name": "Podcasts"}]})
         if p == "/api/v1/books":
             if not c.tandem_ok: return self.answer(401, {"error": "no"})
-            return self.answer(201 if self.command == "POST" else 200, {})
+            return self.answer(201 if self.command == "POST" else 200, {"books": [{"id": i, "title": t, "author": a, "status": "ready", "series": None, "year": 1815} for i, (t, a, _) in c.books.items()]})
+        if p.startswith("/api/v1/books/") and self.command == "DELETE": return self.answer(204 if c.books.pop(p.split("/")[4], None) else 404)
+        if p.startswith("/opds/books/"):
+            if self.headers.get("authorization") != "Basic bWU6cHc=": return self.answer(401)
+            return self.answer(200, c.books[p.split("/")[3]][2])
         if p == "/api/graphql":
             if b"scanLibrary" in body: return self.answer(200, {"data": {"scanLibrary": True}})
             return self.answer(200, {"data": {"libraries": {"nodes": [{"id": "s1", "name": "Comics"}]}}})
         if p == "/api/Account": return self.answer(200, {"username": "me", "roles": ["Admin"]})
         self.answer(200, {})
-    do_GET = do_POST = handle_any
+    do_GET = do_POST = do_DELETE = handle_any
 
 
 def put(name, files, progress=1, skip=()):
@@ -295,13 +299,102 @@ def run(B, F):
     i = ok(me("POST", "/api/items", {"share": sid, "pick": 1, "media": "book"}, files=[]))["added"][0]
     assert i["name"] == "later"
 
+    libraries(B, F, me, bob, tool, conn, get, state, add, k, s, n)
+
     # Removing a library leaves its history
     ok(me("DELETE", f"/api/connections/{k['id']}"))
     h_ = ok(me("GET", "/api/history?q=emma"))["items"]
-    assert len(h_) == 1 and h_[0]["deliveries"][0]["name"] == "Kavita", h_
+    assert h_[-1]["deliveries"][0]["name"] == "Kavita", h_
     ok(me("PUT", "/api/users/2", {"password": "new password"})); assert bob("GET", "/api/state")[0] == 401
     assert not list(LIB.rglob(".*porterr*")), "nothing half copied is left"
     print("audiobooks, trouble, sharing and history ok")
+
+
+def libraries(B, F, me, bob, tool, conn, get, state, add, k, s, n):
+    """What libraries hold already, and carrying it from one to another."""
+    old = LIB / "old"
+    def have(files):
+        for p, d in files.items(): (old / p).parent.mkdir(parents=True, exist_ok=True); (old / p).write_bytes(d)
+    dune, whale = epub("Dune Messiah", "Frank Herbert"), epub("Moby Dick", "Herman Melville")
+    have({"Dune/Dune Messiah - Frank Herbert.epub": dune, "Dune/Dune Messiah - Frank Herbert.mobi": b"mobi", "Dune/metadata.opf": b"<x/>",
+          "Monster/v01.cbz": b"m1", "Monster/v02.cbz": b"m2", "Saga/Saga v01.cbz": b"one", "deep/er/zzz.epub": b"?", "Moby Dick - Herman Melville.epub": whale, ".hidden/x.epub": b"h"})
+    before = {p: p.read_bytes() for p in old.rglob("*") if p.is_file()}
+    o = ok(me("POST", "/api/connections", {"type": "folder", "name": "Old books", "label": "OLD", "media": ["book", "comic"], "receives": False, "settings": {"folder": str(old)}}))
+    assert o["receives"] is False
+    shelf = lambda: ok(me("GET", "/api/shelf"))
+    def quiet(): st = ok(me("GET", "/api/state"))["shelf"]; return not st["reading"] and not st["left"]
+    def settled(): time.sleep(0.2); until("the libraries are read", quiet); return shelf()
+    def row(title, lib=o["id"]):
+        found = [r for r in settled() if r["library_id"] == lib and r["title"] == title]
+        assert len(found) == 1, (title, lib, shelf()); return found[0]
+    assert sorted(r["title"] for r in settled() if r["library_id"] == o["id"]) == ["Dune Messiah", "Moby Dick", "Monster", "Saga", "zzz"], shelf()
+    d = row("Dune Messiah"); assert (d["author"], d["state"], d["files"]) == ("Frank Herbert", "sure", 2) and row("zzz")["state"] == "unsure"
+    # Delivered things are known by what Porterr called them, and grouped with other copies.
+    assert row("Emma!", k["id"])["state"] == "set" and row("Saga", s["id"])["group"] == row("Saga")["group"]
+    assert before == {p: p.read_bytes() for p in old.rglob("*") if p.is_file()}, "reading changes nothing"
+
+    # New downloads leave it alone unless it is picked
+    data, _ = put("Persuasion - Jane Austen", {"Persuasion.epub": epub("Persuasion", "Jane Austen")})
+    it = state(add(data), "done"); assert "Old books" not in [x["name"] for x in it["deliveries"]]
+
+    # Only an admin with a password may move
+    order = {"ids": [d["id"]], "to": [k["id"]], "moves": True}
+    assert bob("POST", "/api/shelf/send", order)[0] == 403 and tool("POST", "/api/shelf/send", order)[0] == 403
+    plan = ok(me("POST", "/api/shelf/plan", order))[0]
+    assert plan["to"][0]["paths"] == [str(LIB / "kav/Dune Messiah/Dune Messiah.epub")] and plan["stays"] == ["Dune/Dune Messiah - Frank Herbert.mobi"] and not plan["not"], plan
+    assert (old / "Dune/Dune Messiah - Frank Herbert.epub").exists() and not (LIB / "kav/Dune Messiah").exists(), "a plan changes nothing"
+
+    def send(ids, to, who=me, **f):
+        last = ok(me("GET", "/api/history"))["items"][0]["id"]
+        r = ok(who("POST", "/api/shelf/send", {"ids": ids, "to": to, **f}))
+        return r, sorted(i["id"] for i in ok(me("GET", "/api/history"))["items"] if i["id"] > last)
+
+    # Moving: what was copied and compared goes, the rest stays
+    r, (i,) = send([d["id"]], [k["id"]], moves=True); it = state(i, "done")
+    assert (LIB / "kav/Dune Messiah/Dune Messiah.epub").read_bytes() == dune and not (old / "Dune/Dune Messiah - Frank Herbert.epub").exists()
+    assert (old / "Dune/Dune Messiah - Frank Herbert.mobi").exists() and (old / "Dune/metadata.opf").exists() and "mobi" in it["error"], it
+    assert me("PUT", f"/api/works/{it['works'][0]['id']}", {"meta": {"title": "x"}})[0] == 400
+    assert row("Dune Messiah", k["id"])["author"] == "Frank Herbert"
+
+    # Copying: a member may, the originals stay, and what is there already is left out
+    r, (i,) = send([row("Moby Dick")["id"], row("Saga")["id"]], [k["id"], s["id"]], who=bob)
+    state(i, "done"); assert r["started"] == 1 and "already" in r["left"][0]["why"], r
+    assert (LIB / "kav/Moby Dick/Moby Dick.epub").read_bytes() == whale == (old / "Moby Dick - Herman Melville.epub").read_bytes()
+    assert me("POST", "/api/shelf/send", {"ids": [row("Moby Dick")["id"]], "to": [s["id"]]})[1]["started"] == 0, "Stump takes comics here"
+
+    # Something else in the way: nothing is deleted until that is settled
+    (LIB / "stu/Monster").mkdir(); (LIB / "stu/Monster/Monster Vol.02.cbz").write_bytes(b"M2")  # as long as the real one
+    r, (i,) = send([row("Monster")["id"]], [k["id"], s["id"]], moves=True); it = state(i, "failed")
+    assert (old / "Monster/v01.cbz").exists() and (old / "Monster/v02.cbz").exists() and it["deliveries"][1]["conflict"], it
+    r, none = send([row("Monster")["id"]], [k["id"]], moves=True); assert not none and "on its way" in r["left"][0]["why"]
+    ok(me("POST", f"/api/items/{i}/retry", {"replace": it["deliveries"][1]["id"]})); state(i, "done")
+    assert not (old / "Monster").exists() and [(LIB / x / "Monster/Monster Vol.02.cbz").read_bytes() for x in ("kav", "stu")] == [b"m2", b"m2"]
+
+    # Unclear: asks first, and leaving it out keeps it
+    z = row("zzz")
+    r, (i,) = send([z["id"]], [k["id"]], moves=True); it = state(i, "review"); assert (old / "deep/er/zzz.epub").exists()
+    ok(me("PUT", f"/api/works/{it['works'][0]['id']}", {"meta": None})); state(i, "done"); assert (old / "deep/er/zzz.epub").exists()
+    ok(me("PUT", "/api/shelf/meta", {"ids": [z["id"]], "meta": {"title": "Known", "authors": ["Now"]}}))
+    # Moving within one library renames
+    r, (i,) = send([z["id"]], [o["id"]], moves=True); state(i, "done")
+    assert (old / "Now/Known.epub").read_bytes() == b"?" and not (old / "deep").exists()
+    r, none = send([row("Known")["id"]], [o["id"]], moves=True); assert not none and "right place" in r["left"][0]["why"], r
+
+    # Tandem hands out files for a password, and forgets what was moved
+    Fake.books["b_1"] = ("Emma", "Jane Austen", b"from tandem")
+    ok(me("POST", "/api/shelf/read", {})); e = row("Emma", n["id"]); assert (e["author"], e["state"]) == ("Jane Austen", "set")
+    r, (i,) = send([e["id"]], [o["id"]]); it = state(i, "failed"); assert "password" in it["error"], it
+    ok(me("PUT", f"/api/connections/{n['id']}", {"type": "tandem", "media": ["book"], "settings": {"url": F, "key": "", "username": "me", "password": "pw"}}))
+    ok(me("POST", f"/api/items/{i}/retry", {})); state(i, "done"); assert (old / "Jane Austen/Emma.epub").read_bytes() == b"from tandem" and "b_1" in Fake.books
+    r, (i,) = send([row("Emma", n["id"])["id"]], [o["id"]], moves=True); state(i, "done"); assert "b_1" not in Fake.books
+    assert not list((TMP / "data/carry").iterdir()), "nothing fetched is left over"
+
+    # A folder that vanishes is an error, not an empty library
+    old.rename(LIB / "away"); ok(me("POST", "/api/shelf/read", {})); rows = settled()
+    assert ok(me("GET", "/api/state"))["shelf"]["errors"] and any(r["library_id"] == o["id"] for r in rows)
+    (LIB / "away").rename(old); ok(me("POST", "/api/shelf/read", {})); settled(); assert not ok(me("GET", "/api/state"))["shelf"]["errors"]
+    ok(me("DELETE", f"/api/connections/{o['id']}")); assert not [r for r in shelf() if r["library_id"] == o["id"]] and (old / "Now/Known.epub").exists()
+    print("existing libraries, copying and moving ok")
 
 
 main()

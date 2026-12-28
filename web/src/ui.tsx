@@ -28,13 +28,13 @@ export function Stubs(p: { deliveries: Delivery[] }) {
 }
 
 export function Tag(p: { item: Item }) {
-  const bad = () => p.item.state === 'failed' || p.item.state === 'gone' || !!p.item.error;
+  const bad = () => p.item.state === 'failed' || p.item.state === 'gone' || (!!p.item.error && p.item.state !== 'done');
   return (
     <li class="tag">
       <div class="tag-kind"><MediaIcon media={p.item.media} /><span class="sr">{mediaName[p.item.media]}</span></div>
       <div class="tag-what">
         <A class="tag-title clip" href={`/items/${p.item.id}`}>{p.item.title}</A>
-        <p classList={{ sub: true, clip: true, bad: bad() }}>{!bad() && p.item.author ? `${p.item.author} · ` : ''}{status(p.item)}</p>
+        <p classList={{ sub: true, clip: true, bad: bad() }}>{!bad() && p.item.author ? `${p.item.author} · ` : ''}{!bad() && p.item.from_name ? `${p.item.moves && p.item.state === 'done' ? 'Moved from' : 'From'} ${p.item.from_name} · ` : ''}{status(p.item)}</p>
         <Show when={p.item.state === 'downloading'}><div class="bar"><div style={{ width: `${p.item.progress * 100}%` }} /></div></Show>
       </div>
       <Stubs deliveries={p.item.deliveries} />
