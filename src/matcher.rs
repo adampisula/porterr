@@ -1,0 +1,161 @@
+//! Decides which book something is. An answer is only taken without asking when two independent
+//! sources agree on it: the file's tags, the torrent's name, or an online lookup.
+
+use crate::media::{Media, Meta, plain};
+use serde::{Deserialize, Serialize};
+
+/// Above this an answer counts as agreed.
+const SURE: f64 = 0.88;
+/// Another book this close to the best one means Porterr has to ask.
+const MARGIN: f64 = 0.08;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Candidate {
+    pub meta: Meta,
+    /// The lookup it came from, or "The file".
+    pub source: String,
+    pub score: f64,
+    pub why: String,
+}
+
+fn alike(a: &str, b: &str) -> f64 {
+    let (a, b) = (plain(a), plain(b));
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let sorted = |s: &str| {
+        let mut w: Vec<_> = s.split(' ').collect();
+        w.sort_unstable();
+        w.join(" ")
+    };
+    strsim::normalized_levenshtein(&a, &b).max(strsim::normalized_levenshtein(&sorted(&a), &sorted(&b)))
+}
+
+/// Subtitles and leading articles are often left out, which costs little.
+fn titles(a: &str, b: &str) -> f64 {
+    let head = |s: &str| s.split(": ").next().unwrap_or(s).to_owned();
+    let bare = |s: &str| ["the ", "a ", "an "].iter().find_map(|x| plain(s).strip_prefix(x).map(str::to_owned)).unwrap_or_else(|| plain(s));
+    alike(a, b).max(alike(&bare(a), &bare(b)) * 0.99).max(alike(&head(a), &head(b)) * 0.96)
+}
+
+fn authors(a: &[String], b: &[String]) -> f64 {
+    let one = |x: &str, y: &str| {
+        // "J. R. R. Tolkien" and "John Tolkien" share the last name and the first letter.
+        let (p, q) = (plain(x), plain(y));
+        let ends = |s: &str| Some((s.chars().next()?, s.rsplit(' ').next()?.to_owned()));
+        let near = ends(&p).is_some() && ends(&p) == ends(&q) && p.contains(' ') && q.contains(' ');
+        alike(x, y).max(if near { 0.92 } else { 0.0 })
+    };
+    a.iter().flat_map(|x| b.iter().map(move |y| one(x, y))).fold(0.0, f64::max).max(alike(&a.join(" "), &b.join(" ")))
+}
+
+/// How well `found` fits what the file or its name says.
+fn fit(found: &Meta, said: &Meta, media: Media) -> (f64, f64) {
+    let title = titles(&found.title, &said.title);
+    let author = if said.authors.is_empty() || found.authors.is_empty() { None } else { Some(authors(&found.authors, &said.authors)) };
+    let score = match (author, media) {
+        (Some(a), Media::Comic) => title * 0.85 + a * 0.15,
+        (Some(a), _) => title * 0.6 + a * 0.4,
+        // A comic's folder only needs the series name, and comic files rarely name an author.
+        (None, Media::Comic) => title * 0.95,
+        (None, _) => title * 0.75,
+    };
+    (score, title)
+}
+
+fn best(found: &Meta, said: &[&Meta], media: Media) -> (f64, f64) {
+    said.iter().map(|s| fit(found, s, media)).fold((0.0, 0.0), |a, b| if b.0 > a.0 { b } else { a })
+}
+
+fn why(score: f64, title: f64, media: Media) -> &'static str {
+    match () {
+        _ if score >= SURE && media == Media::Comic => "Same series name",
+        _ if score >= SURE => "Same title and author",
+        _ if title >= 0.95 => "Same title",
+        _ if title >= 0.6 => "Similar title",
+        _ => "Weak match",
+    }
+}
+
+/// Puts the answers in order, best first, each book once.
+pub fn rank(found: Vec<(String, Meta)>, tags: Option<&Meta>, names: &[Meta], media: Media) -> Vec<Candidate> {
+    let said: Vec<&Meta> = tags.into_iter().chain(names).collect();
+    let mut out: Vec<Candidate> = found
+        .into_iter()
+        .filter(|(_, m)| !plain(&m.title).is_empty())
+        .map(|(source, meta)| {
+            let (score, title) = best(&meta, &said, media);
+            Candidate { why: why(score, title, media).into(), meta, source, score }
+        })
+        .collect();
+    if let Some(t) = tags {
+        let names: Vec<&Meta> = names.iter().collect();
+        let (score, _) = best(t, &names, media);
+        // Slightly behind an equal lookup, which knows the series and the cover.
+        out.push(Candidate { meta: t.clone(), source: "The file".into(), score: score * 0.97, why: "Written in the file".into() });
+    }
+    out.sort_by(|a, b| b.score.total_cmp(&a.score));
+    let mut kept: Vec<Candidate> = vec![];
+    for c in out {
+        if !kept.iter().any(|k| same(&k.meta, &c.meta)) {
+            kept.push(c);
+        }
+    }
+    kept.truncate(8);
+    kept
+}
+
+fn same(a: &Meta, b: &Meta) -> bool {
+    titles(&a.title, &b.title) > 0.95 && (a.authors.is_empty() || b.authors.is_empty() || authors(&a.authors, &b.authors) > 0.85)
+}
+
+/// The answer, when there is no doubt about it.
+pub fn sure(c: &[Candidate]) -> Option<&Candidate> {
+    let first = c.first().filter(|f| f.score >= SURE)?;
+    c.get(1).is_none_or(|second| second.score < first.score - MARGIN).then_some(first)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::media::readings;
+    fn m(title: &str, author: &str) -> Meta {
+        Meta { title: title.into(), authors: Some(author.to_owned()).filter(|a| !a.is_empty()).into_iter().collect(), ..Meta::default() }
+    }
+    fn ask(name: &str, tags: Option<Meta>, found: &[Meta], media: Media) -> (Vec<Candidate>, Option<String>) {
+        let c = rank(found.iter().map(|m| ("L".into(), m.clone())).collect(), tags.as_ref(), &readings(name), media);
+        let s = sure(&c).map(|c| c.meta.title.clone());
+        (c, s)
+    }
+
+    #[test]
+    fn takes_agreement() {
+        let found = [m("Project Hail Mary", "Andy Weir"), m("The Martian", "Andy Weir")];
+        assert_eq!(ask("[M4B] Andy Weir - Project Hail Mary", None, &found, Media::Audiobook).1.unwrap(), "Project Hail Mary");
+        assert_eq!(ask("Project Hail Mary - Andy Weir", None, &found, Media::Audiobook).1.unwrap(), "Project Hail Mary");
+        // Tags and name agree, even when no lookup knows this translation.
+        assert!(ask("Problem trzech cial - Cixin Liu", Some(m("Problem trzech ciał", "Cixin Liu")), &[m("The Three-Body Problem", "Cixin Liu")], Media::Book).1.is_some());
+    }
+    #[test]
+    fn asks_when_unsure() {
+        let dune = [m("Dune", "Frank Herbert"), m("Dune Messiah", "Frank Herbert"), m("Dune", "Brian Herbert")];
+        let (c, s) = ask("dune", None, &dune, Media::Book);
+        assert_eq!((s, c[0].meta.title.as_str(), c[0].why.as_str()), (None, "Dune", "Same title"));
+        assert!(ask("Dune - Frank Herbert", None, &dune, Media::Book).1.is_some());
+        assert!(ask("scan0001", None, &dune, Media::Book).1.is_none());
+        assert!(ask("anything", None, &[], Media::Book).0.is_empty());
+        // Wrong tags must not win on their own.
+        assert!(ask("Emma - Jane Austen", Some(m("Converted by calibre", "Someone")), &[], Media::Book).1.is_none());
+    }
+    #[test]
+    fn matches_comics_by_series() {
+        let found = [m("Berserk", "Kentarou Miura"), m("Berserk of Gluttony", "Isshiki")];
+        assert_eq!(ask("Berserk", None, &found, Media::Comic).1.unwrap(), "Berserk");
+        assert!(ask("The Boys", None, &[m("Boys Over Flowers", "Kamio")], Media::Comic).1.is_none());
+    }
+    #[test]
+    fn forgives_initials() {
+        assert!(authors(&["J.R.R. Tolkien".into()], &["John Tolkien".into()]) > 0.9);
+        assert!(authors(&["Frank Herbert".into()], &["Brian Herbert".into()]) < 0.85);
+    }
+}

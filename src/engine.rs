@@ -1,0 +1,319 @@
+//! Follows downloads and carries them on: find out what they are, ask when unsure, deliver.
+
+use crate::api::App;
+use crate::conn::{Client, Delivery, Event, Kind, Library, Message, Open, Query, Remote};
+use crate::db::{self, Item, WorkRow};
+use crate::matcher::{self, Candidate};
+use crate::media::{self, Media, Meta, Work};
+use anyhow::{Context, Result, bail, ensure};
+use rusqlite::params;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::time::Duration;
+use tracing::{info, warn};
+
+impl App {
+    /// Opens a connection, or returns the one that is open.
+    pub fn open(&self, id: i64) -> Result<Open> {
+        if let Some(o) = self.open.lock().unwrap().get(&id) {
+            return Ok(o.clone());
+        }
+        let c = self.db.conn(id)?.context("This connection was removed.")?;
+        let o = (crate::conn::type_of(&c.type_id)?.open)(&c.settings, &self.http)?;
+        self.open.lock().unwrap().insert(id, o.clone());
+        Ok(o)
+    }
+    pub fn client(&self, id: i64) -> Result<Arc<dyn Client>> {
+        if let Open::Client(c) = self.open(id)? { Ok(c) } else { bail!("This connection is not a download client.") }
+    }
+    pub fn library(&self, id: i64) -> Result<Arc<dyn Library>> {
+        if let Open::Library(c) = self.open(id)? { Ok(c) } else { bail!("This connection is not a library.") }
+    }
+
+    fn health(&self, id: i64, r: &Result<impl Sized>) {
+        let error = r.as_ref().err().map(|e| format!("{e:#}"));
+        if let Ok(true) = self.db.set_health(id, error.as_deref()) {
+            if let Some(e) = &error {
+                warn!("connection {id}: {e}");
+            }
+            self.changed();
+        }
+    }
+
+    pub fn notify(self: &Arc<Self>, event: Event, item: i64, title: String, text: String) {
+        let app = self.clone();
+        tokio::spawn(async move {
+            let link = app.public_url.as_ref().map(|u| format!("{u}/items/{item}"));
+            let m = Message { event, title, text, link, item };
+            for c in app.db.active(Kind::Notifier, None).unwrap_or_default() {
+                if let Ok(Open::Notifier(n)) = app.open(c.id) && n.wants(event) {
+                    app.health(c.id, &n.send(&m).await);
+                }
+            }
+        });
+    }
+
+    /// Asks every lookup that knows this media type. Lookups that fail are noted and left out.
+    pub async fn search(&self, q: &Query) -> Vec<(String, Meta)> {
+        let all = self.db.active(Kind::Lookup, Some(q.media)).unwrap_or_default();
+        let asked = all.into_iter().map(|c| async move {
+            let Ok(Open::Lookup(l)) = self.open(c.id) else { return vec![] };
+            let found = tokio::time::timeout(Duration::from_secs(20), l.search(q)).await.unwrap_or_else(|_| bail!("{} took too long to answer.", c.name));
+            self.health(c.id, &found);
+            found.unwrap_or_default().into_iter().map(|m| (c.name.clone(), m)).collect()
+        });
+        futures_util::future::join_all(asked).await.into_iter().flatten().collect()
+    }
+
+    /// Starts work on an item unless it is being worked on. Returns whether it started.
+    pub fn start(self: &Arc<Self>, id: i64) -> bool {
+        if !self.running.lock().unwrap().insert(id) {
+            return false;
+        }
+        let app = self.clone();
+        tokio::spawn(async move {
+            let _one_of_two = app.slots.acquire().await;
+            if let Err(e) = work_on(&app, id).await {
+                let text = format!("{e:#}");
+                warn!("item {id}: {text}");
+                let _ = app.db.set_state(id, "failed", Some(&text));
+                let name = app.db.item(id).ok().flatten().map_or(String::new(), |i| i.name);
+                app.notify(Event::Failed, id, format!("{name} did not arrive"), text);
+            }
+            app.running.lock().unwrap().remove(&id);
+            app.changed();
+        });
+        true
+    }
+}
+
+pub async fn run(app: Arc<App>) {
+    // Whatever a restart interrupted.
+    for i in app.db.items("state IN ('checking', 'delivering')", &[]).unwrap_or_default() {
+        app.start(i.id);
+    }
+    let mut last_check = tokio::time::Instant::now() - Duration::from_secs(3600);
+    loop {
+        if let Err(e) = follow(&app).await {
+            warn!("following downloads: {e:#}");
+        }
+        if last_check.elapsed() > Duration::from_secs(900) {
+            last_check = tokio::time::Instant::now();
+            tokio::spawn(check_libraries(app.clone()));
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(4), app.wake.notified()).await;
+    }
+}
+
+/// Clients are checked by using them and lookups are other people's servers, so only libraries.
+async fn check_libraries(app: Arc<App>) {
+    for c in app.db.active(Kind::Library, None).unwrap_or_default() {
+        let r = match app.open(c.id) {
+            Ok(o) => tokio::time::timeout(Duration::from_secs(30), o.test()).await.unwrap_or_else(|_| Err(anyhow::anyhow!("It took too long to answer."))),
+            Err(e) => Err(e),
+        };
+        app.health(c.id, &r);
+    }
+}
+
+async fn follow(app: &Arc<App>) -> Result<()> {
+    let items = app.db.items("state IN ('downloading', 'gone')", &[])?;
+    let mut clients: Vec<i64> = items.iter().filter_map(|i| i.client_id).collect();
+    clients.sort_unstable();
+    clients.dedup();
+    for id in clients {
+        let list = match app.client(id) {
+            Ok(c) => c.list().await,
+            Err(e) => Err(e),
+        };
+        app.health(id, &list);
+        let Ok(list) = list else { continue };
+        for i in items.iter().filter(|i| i.client_id == Some(id)) {
+            let found = list.iter().find(|r| r.hashes.iter().any(|h| i.hashes.contains(h)));
+            update(app, i, found)?;
+        }
+    }
+    Ok(())
+}
+
+fn update(app: &Arc<App>, i: &Item, found: Option<&Remote>) -> Result<()> {
+    let Some(r) = found else {
+        // A new torrent can take a moment to appear.
+        if i.state != "gone" && i.seen_at < crate::now() - 60_000 {
+            app.db.set_state(i.id, "gone", Some("The download client no longer has this torrent."))?;
+            app.changed();
+        }
+        return Ok(());
+    };
+    let state = if r.done { "checking" } else { "downloading" };
+    let news = (r.progress - i.progress).abs() > 0.001 || r.eta != i.eta || r.error != i.error || i.state != state || r.size != i.size;
+    // A magnet link may only get its real name now.
+    app.db.lock().execute(
+        "UPDATE items SET state = ?2, progress = ?3, size = ?4, eta = ?5, error = ?6, root = ?7, seen_at = ?8, name = ?9 WHERE id = ?1 AND state IN ('downloading', 'gone')",
+        params![i.id, state, r.progress, r.size as i64, r.eta, r.error, r.root.display().to_string(), crate::now(), if r.name.is_empty() { &i.name } else { &r.name }],
+    )?;
+    if r.done {
+        app.start(i.id);
+    }
+    if news {
+        app.changed();
+    }
+    Ok(())
+}
+
+async fn work_on(app: &Arc<App>, id: i64) -> Result<()> {
+    let Some(item) = app.db.item(id)? else { return Ok(()) };
+    if app.db.works(id)?.is_empty() {
+        app.db.set_state(id, "checking", None)?;
+        app.changed();
+        identify(app, &item).await?;
+    }
+    let works = app.db.works(id)?;
+    let open: Vec<_> = works.iter().filter(|w| w.state == "asking").collect();
+    if let Some(first) = open.first() {
+        app.db.set_state(id, "review", None)?;
+        let title = if open.len() == 1 { format!("Which {} is “{}”?", item.media.word(), first.name) } else { format!("{} needs {} answers", item.name, open.len()) };
+        app.notify(Event::Ask, id, title, "Porterr isn’t sure what this is. Open it to choose.".into());
+        return Ok(());
+    }
+    deliver(app, &item, &works).await
+}
+
+async fn identify(app: &Arc<App>, item: &Item) -> Result<()> {
+    let client = app.client(item.client_id.context("The download client was removed.")?)?;
+    let hash = item.hashes.first().context("no hash")?;
+    // v2 torrents go by a shortened hash, so use the one the client itself gives.
+    let remote = client.list().await?.into_iter().find(|r| r.hashes.iter().any(|h| item.hashes.contains(h))).context("The download client no longer has this torrent.")?;
+    let files = client.files(remote.hashes.first().unwrap_or(hash)).await?;
+    let root = remote.root.clone();
+    let found = media::works(&item.name, &files, item.media);
+    ensure!(!found.is_empty(), "There are no {} files in this download.", item.media.word());
+    let sample = crate::deliver::inside(&root, &found[0].files[0].path)?;
+    ensure!(sample.is_file(), "Porterr can’t see {}. Check the download folders in the settings of the download client, and that they are mounted.", sample.display());
+    app.db.lock().execute("UPDATE items SET root = ?2 WHERE id = ?1", params![item.id, root.display().to_string()])?;
+
+    let alone = found.len() == 1;
+    let mut rows = vec![];
+    for w in found {
+        let (r, copy) = (root.clone(), w.clone());
+        let tags = tokio::task::spawn_blocking(move || media::tags(&r, &copy)).await?;
+        let (meta, candidates) = match item.preset.clone().filter(|_| alone) {
+            Some(m) => (Some(m), vec![]),
+            None => {
+                let candidates = recognise(app, &w, item, alone, tags).await;
+                (matcher::sure(&candidates).map(|c| c.meta.clone()), candidates)
+            }
+        };
+        info!("item {}: “{}” is {}", item.id, w.name, meta.as_ref().map_or("unclear".into(), |m| format!("“{}”", m.title)));
+        rows.push((w, meta, candidates));
+    }
+    let mut c = app.db.lock();
+    let t = c.transaction()?;
+    for (w, meta, candidates) in rows {
+        let state = if meta.is_some() { "set" } else { "asking" };
+        t.execute("INSERT INTO works (item_id, name, files, candidates, meta, state) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![item.id, w.name, db::text(&w.files), db::text(&candidates), meta.map(|m| db::text(&m)), state])?;
+    }
+    t.commit()?;
+    Ok(())
+}
+
+async fn recognise(app: &App, w: &Work, item: &Item, alone: bool, tags: Option<Meta>) -> Vec<Candidate> {
+    let mut names = vec![];
+    for n in std::iter::once(&w.name).chain(alone.then_some(&item.name)) {
+        if item.media == Media::Comic {
+            names.push(Meta { title: media::comic(n).title, ..Meta::default() });
+            names.push(media::readings(n).remove(0));
+        } else {
+            names.extend(media::readings(n));
+        }
+    }
+    names.retain(|m| !media::plain(&m.title).is_empty());
+    names.dedup();
+    let mut found = vec![];
+    // The tags first, then the likeliest readings of the name.
+    let mut asked: Vec<(String, String)> = vec![];
+    for m in tags.iter().chain(&names).take(4) {
+        let q = Query { title: m.title.clone(), author: if item.media == Media::Comic { String::new() } else { m.authors.first().cloned().unwrap_or_default() }, media: item.media };
+        let key = (media::plain(&q.title), media::plain(&q.author));
+        if asked.contains(&key) {
+            continue;
+        }
+        asked.push(key);
+        found.extend(app.search(&q).await);
+        if matcher::sure(&matcher::rank(found.clone(), tags.as_ref(), &names, item.media)).is_some() {
+            break;
+        }
+    }
+    matcher::rank(found, tags.as_ref(), &names, item.media)
+}
+
+async fn deliver(app: &Arc<App>, item: &Item, works: &[WorkRow]) -> Result<()> {
+    let works: Vec<(&WorkRow, Work, &Meta)> = works.iter().filter(|w| w.state == "set").filter_map(|w| Some((w, Work { name: w.name.clone(), files: w.files.clone() }, w.meta.as_ref()?))).collect();
+    if works.is_empty() {
+        app.db.set_state(item.id, "done", None)?;
+        return Ok(());
+    }
+    app.db.set_state(item.id, "delivering", None)?;
+    let item = app.db.item(item.id)?.context("The item was removed.")?;
+    let root = PathBuf::from(item.root.as_deref().context("Porterr doesn’t know where the files are.")?);
+    for d in app.db.deliveries(item.id)?.into_iter().filter(|d| d.state != "done") {
+        let replace = app.replace.lock().unwrap().remove(&d.id);
+        app.db.lock().execute("UPDATE deliveries SET state = 'copying', progress = 0, error = NULL, conflict = 0 WHERE id = ?1", [d.id])?;
+        app.changed();
+        let result = deliver_to(app, &item, &root, &works, &d, replace).await;
+        let c = app.db.lock();
+        match &result {
+            Ok(note) => c.execute("UPDATE deliveries SET state = 'done', progress = 1, error = ?2, done_at = ?3 WHERE id = ?1", params![d.id, note, crate::now()])?,
+            Err(e) => c.execute("UPDATE deliveries SET state = 'failed', error = ?2, conflict = ?3 WHERE id = ?1", params![d.id, format!("{e:#}"), e.chain().any(|c| c.is::<crate::deliver::Conflict>())])?,
+        };
+        drop(c);
+        app.changed();
+    }
+    let all = app.db.deliveries(item.id)?;
+    let title = match works.as_slice() {
+        [(_, _, m)] => m.title.clone(),
+        _ => item.name.clone(),
+    };
+    let failed: Vec<_> = all.iter().filter(|d| d.state == "failed").collect();
+    if let Some(first) = failed.first() {
+        app.db.set_state(item.id, "failed", None)?;
+        app.notify(Event::Failed, item.id, format!("{title} did not reach {}", failed.iter().map(|d| d.name.as_str()).collect::<Vec<_>>().join(", ")), first.error.clone().unwrap_or_default());
+    } else {
+        app.db.set_state(item.id, "done", None)?;
+        info!("item {}: delivered “{title}”", item.id);
+        app.notify(Event::Delivered, item.id, title, format!("Delivered to {}", all.iter().map(|d| d.name.as_str()).collect::<Vec<_>>().join(", ")));
+    }
+    Ok(())
+}
+
+/// Returns a note when everything arrived but the app could not be told.
+async fn deliver_to(app: &Arc<App>, item: &Item, root: &std::path::Path, works: &[(&WorkRow, Work, &Meta)], d: &db::DeliveryRow, replace: bool) -> Result<Option<String>> {
+    let library = app.library(d.library_id)?;
+    let todo: Vec<_> = works.iter().filter(|(row, ..)| !d.paths.contains_key(&row.id.to_string())).collect();
+    let mut total = 0;
+    for (_, w, m) in &todo {
+        total += library.size(w, m, item.media)?;
+    }
+    let (copied, told) = (AtomicU64::new(0), AtomicI64::new(0));
+    let (a, id) = (app.clone(), d.id);
+    let progress: crate::deliver::Progress = Arc::new(move |n| {
+        let at = copied.fetch_add(n, Ordering::Relaxed) + n;
+        let now = crate::now();
+        if now - told.load(Ordering::Relaxed) > 700 {
+            told.store(now, Ordering::Relaxed);
+            let _ = a.db.lock().execute("UPDATE deliveries SET progress = ?2 WHERE id = ?1", params![id, (at as f64 / total.max(1) as f64).min(1.0)]);
+            a.changed();
+        }
+    });
+    let mut paths = d.paths.clone();
+    for (row, w, m) in todo {
+        let went = library.deliver(Delivery { root, work: w, meta: m, media: item.media, replace, progress: progress.clone() }).await?;
+        paths.insert(row.id.to_string(), went);
+        app.db.lock().execute("UPDATE deliveries SET paths = ?2 WHERE id = ?1", params![d.id, db::text(&paths)])?;
+    }
+    let all: Vec<String> = paths.into_values().flatten().collect();
+    let told = library.after(&all).await;
+    app.health(d.library_id, &told);
+    Ok(told.err().map(|e| format!("The files are there, but the scan didn’t start: {e:#}")))
+}
