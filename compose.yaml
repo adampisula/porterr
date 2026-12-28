@@ -1,0 +1,28 @@
+name: porterr
+services:
+  porterr:
+    image: ${PORTERR_IMAGE:-registry.resources.lan/adampisula/porterr:latest}
+    # Must own ./data and be allowed to write to MEDIA_DIR.
+    user: "${PORTERR_USER:-1000:1000}"
+    restart: unless-stopped
+    ports:
+      - "${PORTERR_PORT:-8097}:8080"
+    environment:
+      # The address you open it at, e.g. https://porterr.resources.lan. Links in notifications use it.
+      PORTERR_PUBLIC_URL: ${PORTERR_PUBLIC_URL:-}
+      PORTERR_LOG: ${PORTERR_LOG:-info}
+      PORTERR_CA: /etc/porterr/ca.crt
+    volumes:
+      # Create it before the first start (mkdir data), or Docker makes it owned by root.
+      - ./data:/data
+      # What qBittorrent downloads. Read-only: Porterr never changes a torrent's files.
+      - ${DOWNLOADS_DIR:?set the folder qBittorrent downloads into}:/downloads:ro
+      # Where the library folders are.
+      - ${MEDIA_DIR:?set the folder that holds your libraries}:/media
+      # Lets Porterr trust your own certificates, the same way this server does.
+      - /etc/ssl/certs/ca-certificates.crt:/etc/porterr/ca.crt:ro
+    healthcheck:
+      test: [CMD, porterr, healthcheck]
+      interval: 15s
+      timeout: 5s
+      start_period: 10s

@@ -322,7 +322,7 @@ pub async fn check(who: &str, r: reqwest::Result<reqwest::Response>) -> Result<r
         Err(e) if e.is_connect() => {
             let e = anyhow::Error::from(e.without_url());
             if format!("{e:#}").contains("certificate") {
-                bail!("{who} has a certificate that Porterr doesn’t trust. Add your CA to the server and mount /etc/ssl/certs.");
+                bail!("{who} has a certificate that Porterr doesn’t trust. Add your CA to the server, then restart Porterr.");
             }
             bail!("{who} can’t be reached. Check the address, and that it is running.")
         }

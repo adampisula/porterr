@@ -33,9 +33,19 @@ pub fn random_token() -> String {
     hex(&rand::random::<[u8; 24]>())
 }
 
-/// Trusts the certificates of the system, which is where a home network's own CA goes.
+/// Trusts the system's certificates, and those in `PORTERR_CA` for a home network's own CA.
 pub fn http_client() -> Result<reqwest::Client> {
-    let certs = rustls_native_certs::load_native_certs().certs;
+    let mut certs = rustls_native_certs::load_native_certs().certs;
+    if let Some(file) = env("PORTERR_CA") {
+        let more = rustls_native_certs::load_certs_from_paths(Some(file.as_ref()), None);
+        if let Some(e) = more.errors.first() {
+            tracing::warn!("PORTERR_CA: {e}");
+        }
+        certs.extend(more.certs);
+    }
+    if certs.is_empty() {
+        tracing::warn!("no certificates found, so nothing over HTTPS will work");
+    }
     let certs: Vec<_> = certs.iter().filter_map(|c| reqwest::Certificate::from_der(c).ok()).collect();
     Ok(reqwest::Client::builder().tls_certs_only(certs).connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(60)).user_agent(concat!("Porterr/", env!("CARGO_PKG_VERSION"))).build()?)
 }
