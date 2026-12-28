@@ -1,0 +1,22 @@
+{
+  "name": "porterr-web",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "check": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@fontsource/barlow": "^5.2.8",
+    "@fontsource/barlow-condensed": "^5.2.8",
+    "@solidjs/router": "^0.15.4",
+    "lucide-solid": "^1.96.0",
+    "solid-js": "^1.9.21"
+  },
+  "devDependencies": {
+    "typescript": "^7.1.2",
+    "vite": "^8.4.5",
+    "vite-plugin-solid": "^2.11.17"
+  }
+}

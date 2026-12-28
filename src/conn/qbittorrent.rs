@@ -1,4 +1,4 @@
-use super::{Client, Field, Input, Kind, Open, Remote, Source, Type, check, field, send};
+use super::{Client, Field, Input, Kind, Open, Remote, Source, Type, check, field};
 use crate::media::{ALL, Media};
 use crate::torrent::Torrent;
 use anyhow::{Context, Result, bail, ensure};
@@ -97,7 +97,16 @@ impl Qbittorrent {
         if !self.key.is_empty() || self.username.is_empty() {
             return Ok(None);
         }
-        let r = send("qBittorrent", self.http.post(format!("{}/api/v2/auth/login", self.url)).form(&[("username", &self.username), ("password", &self.password)])).await?;
+        let r = self.http.post(format!("{}/api/v2/auth/login", self.url)).form(&[("username", &self.username), ("password", &self.password)]).send().await;
+        if matches!(&r, Ok(r) if r.status() == StatusCode::UNAUTHORIZED) {
+            // Its start page is open to everyone, unless it refuses the address itself.
+            let start = self.http.get(&self.url).send().await;
+            ensure!(!start.is_ok_and(|s| s.status() == StatusCode::UNAUTHORIZED), "qBittorrent refuses this address, whatever the password. The port in the address has to be the one set in qBittorrent under Web UI (WEBUI_PORT in Docker), or turn off “Enable Host header validation” there.");
+        }
+        if matches!(&r, Ok(r) if r.status() == StatusCode::FORBIDDEN) {
+            bail!("qBittorrent has locked Porterr out for a while after too many wrong passwords.");
+        }
+        let r = check("qBittorrent", r).await?;
         let cookies: Vec<_> = r.headers().get_all(header::SET_COOKIE).iter().filter_map(|c| c.to_str().ok()?.split(';').next().map(str::to_owned)).collect();
         // Before 5.2 a wrong password also answers 200, with the text "Fails."
         ensure!(r.text().await.unwrap_or_default().trim() != "Fails.", "qBittorrent refused the sign-in. Check the user name and password.");

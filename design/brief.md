@@ -1,6 +1,6 @@
 # Porterr: design brief
 
-_2026-12-28 · draft, waiting for a direction_
+_2026-12-28 · direction chosen: Tags_
 
 ## Summary
 
@@ -54,7 +54,7 @@ in the same Kavita.
 | --- | --- | --- |
 | Download client | qBittorrent | Address, sign-in, category per media type, path mapping |
 | Library | Audiobookshelf, Kavita, Stump, Tandem, plain folder | Media types it takes, folder and layout template or upload, what to do after copying |
-| Lookup | Open Library, Audnexus, more later | Media types, priority, key if needed |
+| Lookup | Open Library, Audible, AniList, Comic Vine | Media types, priority, key if needed |
 | Notification | ntfy, webhook | Events it is sent |
 
 - Every connection has a name, a short label of up to four letters for the queue, an on/off switch, a Test button and its own last error.
@@ -72,9 +72,12 @@ in the same Kavita.
 | Stump | books, comics | Folder |
 | Tandem | books | Upload: `POST /api/v1/books`, admin token, 200 MB at most. It has no watched folder, and refuses comics |
 
-## Assumed until someone says otherwise
+## Also settled
 
-- One password for the web page, plus an API token.
+- Users with their own passwords: admins and members. Tokens for tools, which can add and answer but not change connections, users or tokens.
+- Porterr replaces Chaptarr.
+- Orange means one thing: this needs you. Nothing else uses it, focus rings included.
+- Comics whose lookups share one title are not asked about when every one of them leads to the same paths.
 - Completion comes from qBittorrent's API, not from watching the folder: a file's presence doesn't say it is finished.
 - Copies are written under a temporary name and renamed when complete, so no app scans half a file.
 - Notifications go to the existing ntfy server: needs an answer, failed, and optionally delivered.

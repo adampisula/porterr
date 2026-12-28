@@ -115,6 +115,15 @@ pub fn sure(c: &[Candidate]) -> Option<&Candidate> {
     c.get(1).is_none_or(|second| second.score < first.score - MARGIN).then_some(first)
 }
 
+/// The best answer when all that rival it carry the same title, along with those rivals. Which of
+/// them it is only matters if the files would then go somewhere else.
+pub fn namesakes(c: &[Candidate]) -> Option<(&Meta, Vec<Meta>)> {
+    let first = c.first().filter(|f| f.score >= SURE)?;
+    let rivals: Vec<_> = c[1..].iter().take_while(|r| r.score >= first.score - MARGIN).collect();
+    let title = &first.meta.title;
+    rivals.iter().all(|r| titles(&r.meta.title, title) > 0.95).then(|| (&first.meta, rivals.iter().map(|r| Meta { title: title.clone(), ..r.meta.clone() }).collect()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -152,6 +161,14 @@ mod tests {
         let found = [m("Berserk", "Kentarou Miura"), m("Berserk of Gluttony", "Isshiki")];
         assert_eq!(ask("Berserk", None, &found, Media::Comic).1.unwrap(), "Berserk");
         assert!(ask("The Boys", None, &[m("Boys Over Flowers", "Kamio")], Media::Comic).1.is_none());
+    }
+    #[test]
+    fn knows_namesakes() {
+        let rivals = |found: &[Meta]| namesakes(&ask("Berserk", None, found, Media::Comic).0).map(|(m, r)| (m.authors[0].clone(), r.len()));
+        assert_eq!(rivals(&[m("Berserk", "Kentarou Miura"), m("Berserk!", "Graham Chester"), m("Berserker", "Fred Saberhagen")]), Some(("Kentarou Miura".into(), 1)));
+        assert_eq!(rivals(&[m("Berserker", "Fred Saberhagen")]), None);
+        // Books need the author too, so a title alone never gets this far.
+        assert!(namesakes(&ask("dune", None, &[m("Dune", "Frank Herbert"), m("Dune", "Brian Herbert")], Media::Book).0).is_none());
     }
     #[test]
     fn forgives_initials() {

@@ -56,7 +56,9 @@ impl App {
 
     /// Asks every lookup that knows this media type. Lookups that fail are noted and left out.
     pub async fn search(&self, q: &Query) -> Vec<(String, Meta)> {
-        let all = self.db.active(Kind::Lookup, Some(q.media)).unwrap_or_default();
+        let mut all = self.db.active(Kind::Lookup, Some(q.media)).unwrap_or_default();
+        // Between equal answers, a lookup that is only about this type knows better.
+        all.sort_by_key(|c| crate::conn::TYPES.iter().find(|t| t.id == c.type_id).map_or(9, |t| t.media.len()));
         let asked = all.into_iter().map(|c| async move {
             let Ok(Open::Lookup(l)) = self.open(c.id) else { return vec![] };
             let found = tokio::time::timeout(Duration::from_secs(20), l.search(q)).await.unwrap_or_else(|_| bail!("{} took too long to answer.", c.name));
@@ -202,7 +204,8 @@ async fn identify(app: &Arc<App>, item: &Item) -> Result<()> {
             Some(m) => (Some(m), vec![]),
             None => {
                 let candidates = recognise(app, &w, item, alone, tags).await;
-                (matcher::sure(&candidates).map(|c| c.meta.clone()), candidates)
+                let sure = matcher::sure(&candidates).map(|c| c.meta.clone()).or_else(|| same_place(app, item, &w, &candidates));
+                (sure, candidates)
             }
         };
         info!("item {}: “{}” is {}", item.id, w.name, meta.as_ref().map_or("unclear".into(), |m| format!("“{}”", m.title)));
@@ -216,6 +219,19 @@ async fn identify(app: &Arc<App>, item: &Item) -> Result<()> {
     }
     t.commit()?;
     Ok(())
+}
+
+/// The best candidate, if every library would put the files in the same place for its namesakes.
+fn same_place(app: &App, item: &Item, w: &Work, candidates: &[Candidate]) -> Option<Meta> {
+    let (first, rivals) = matcher::namesakes(candidates)?;
+    for d in app.db.deliveries(item.id).ok()? {
+        let library = app.library(d.library_id).ok()?;
+        let paths = library.preview(w, first, item.media).ok()?;
+        if !rivals.iter().all(|r| library.preview(w, r, item.media).is_ok_and(|p| p == paths)) {
+            return None;
+        }
+    }
+    Some(first.clone())
 }
 
 async fn recognise(app: &App, w: &Work, item: &Item, alone: bool, tags: Option<Meta>) -> Vec<Candidate> {
