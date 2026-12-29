@@ -78,6 +78,10 @@ The Library page shows everything that is in your connected libraries, one row p
 library that has it. Folders are read from disk, so an app's folder shows what is in it with or without a key.
 Reading changes nothing. Porterr looks up what each title is, and you can correct it.
 
+An app may not have noticed files in its folder, for example when they were put on a network share, which gives no
+sign of it. With Audiobookshelf's address and key, Porterr says which audiobooks it doesn't show yet, and **Scan now**
+has it look.
+
 Select titles and choose **Copy or move**. You see the exact paths before anything happens.
 
 - **Copy** leaves the originals. A library that has the title already is left out.
@@ -87,27 +91,40 @@ Select titles and choose **Copy or move**. You see the exact paths before anythi
   covers and `metadata.opf`. Porterr lists them.
 - Moving a title into the library it is in renames its files to that library's layout.
 
-Audiobookshelf lists moved books as missing until you remove them there. Tandem only hands out files for a user
-name and password, so add those to its connection to copy from it. Moving a book out of Tandem also deletes the
-audio and reading positions it has for it.
+Audiobookshelf lists moved books as missing until you remove them there. Moving a book out of Tandem also deletes
+the audio and reading positions it has for it.
 
-## Cleaning up with an assistant
+### Between Tandem and Audiobookshelf
 
-Porterr works without one. If you add an assistant under Connections, admins get **Clean up** on the Library page.
-A language model reads the list of titles, authors and file names and suggests what to change: wrong or missing
-details, copies of the same title, titles in the wrong library, and gaps in a series. You can also ask for something,
-such as "copy all comics to Stump".
+Each connection only offers the types that are ticked in it, so tick both Books and Audiobooks where you want both.
 
-- **It only suggests.** Porterr drops what doesn't fit your libraries, checks new titles against the lookups, and
-  waits for your click on each one.
+| | To Audiobookshelf | To Tandem |
+| --- | --- | --- |
+| E-book | Copied as an EPUB | Uploaded |
+| Audiobook | Tandem makes one M4B with chapters of its recording, which takes a few minutes | Porterr asks which e-book it belongs to |
+
+Recordings can be copied out of Tandem 0.11 and newer, and only copied, since the M4B is a new file. An older Tandem
+hands out its e-books only for a user name and password, which you can add to its connection.
+
+## Cleaning up
+
+Admins get **Clean up** on the Library page. Porterr compares what each app shows with the files and the lookups, and
+suggests what to change: titles that are file names, missing or reversed authors, missing series numbers, copies of the
+same title, gaps in a series, and recordings that Tandem or Audiobookshelf could use from the other.
+
+If you add an assistant under Connections, a language model then looks at the rest: misspelled titles, unclear ones,
+and titles in the wrong library. You can also ask it for something, such as "copy all comics to Stump".
+
+- **Nothing happens by itself.** Porterr drops ideas of the model that don't fit your libraries or that no lookup or
+  file name supports, and waits for your click on each one.
 - **Corrections** go to Audiobookshelf and Tandem through their own settings, and into the EPUB file for the others,
   since Kavita and Stump show what the file says. For anything else Porterr tells you what to do by hand.
 - **Removed files** wait 30 days in `.porterr-removed` inside the library, and Undo brings them back. Tandem has no
   such place: a book removed there is gone, and Porterr asks twice.
-- **What is sent:** titles, authors, series, years and file names, never the files. With your own model server
+- **What is sent to the model:** titles, authors, series, years and file names, never the files. With your own model server
   (anything with OpenAI's chat format, such as Ollama) that stays at home. Small models miss a lot.
 
-The same corrections work without an assistant: open a title on the Library page and tick "Change it in the apps too".
+To correct something yourself, open it on the Library page and tick "Change it in the apps too".
 
 ## From a phone
 

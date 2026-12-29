@@ -1,6 +1,7 @@
 mod api;
 mod assist;
 mod auth;
+mod checks;
 mod conn;
 mod db;
 mod deliver;

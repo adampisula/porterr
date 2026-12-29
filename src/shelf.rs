@@ -37,6 +37,16 @@ impl App {
         self.shelf.dirty.lock().unwrap().extend(libraries);
         self.shelf.wake.notify_one();
     }
+    /// Reads them after so many seconds each, when an app was told to look for something.
+    pub fn read_later(self: &Arc<Self>, libraries: Vec<i64>, seconds: &'static [u64]) {
+        let app = self.clone();
+        tokio::spawn(async move {
+            for s in seconds {
+                tokio::time::sleep(Duration::from_secs(*s)).await;
+                app.read_again(libraries.iter().copied());
+            }
+        });
+    }
     pub fn read_all(&self) {
         self.read_again(self.db.active(Kind::Library, None).unwrap_or_default().into_iter().map(|c| c.id));
     }
@@ -114,7 +124,7 @@ async fn read(app: &Arc<App>, id: i64) -> Result<()> {
         let said = h.meta.clone().or_else(|| w.files.iter().find_map(|f| known.get(&folder.as_ref()?.join(&f.path).display().to_string())).cloned());
         let row = match before.remove(&(media.word().to_owned(), h.shelved.key.clone())) {
             Some((row, state)) => {
-                t.execute("UPDATE shelf SET name = ?2, files = ?3, size = ?4, gone_at = NULL WHERE id = ?1", params![row, w.name, db::text(&w.files), size as i64])?;
+                t.execute("UPDATE shelf SET name = ?2, files = ?3, size = ?4, shown = COALESCE(?5, shown), unseen = ?6, gone_at = NULL WHERE id = ?1", params![row, w.name, db::text(&w.files), size as i64, h.shown.as_ref().map(db::text), h.unseen])?;
                 if state == "set" && h.meta.is_none() {
                     continue;
                 }
@@ -122,7 +132,7 @@ async fn read(app: &Arc<App>, id: i64) -> Result<()> {
             }
             None => {
                 let guess = media::guess(w, media);
-                t.execute("INSERT INTO shelf (library_id, media, key, name, files, size, meta, state) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'new')", params![id, media.word(), h.shelved.key, w.name, db::text(&w.files), size as i64, db::text(&guess)])?;
+                t.execute("INSERT INTO shelf (library_id, media, key, name, files, size, meta, state, shown, unseen) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'new', ?8, ?9)", params![id, media.word(), h.shelved.key, w.name, db::text(&w.files), size as i64, db::text(&guess), h.shown.as_ref().map(db::text), h.unseen])?;
                 t.last_insert_rowid()
             }
         };
@@ -155,17 +165,22 @@ fn delivered(app: &App, library: i64) -> Result<HashMap<String, Meta>> {
 
 /// Works out what one thing in a library is.
 async fn learn(app: &Arc<App>, row: &ShelfRow) -> Result<()> {
-    let root = app.library(row.library_id)?.folder().map(PathBuf::from);
+    let library = app.library(row.library_id)?;
+    let root = library.folder().map(PathBuf::from);
     let work = Work { name: row.name.clone(), files: row.files.clone() };
     let copy = work.clone();
     let tags = tokio::task::spawn_blocking(move || media::tags(&root?, &copy)).await?;
-    let candidates = engine::recognise(app, row.media, media::shelf_readings(&work, row.media), tags.as_ref()).await;
+    let mut names = media::shelf_readings(&work, row.media);
+    names.extend(row.shown.iter().filter(|m| !m.authors.is_empty()).cloned());
+    let candidates = engine::recognise(app, row.media, names, tags.as_ref()).await;
+    // Other apps show what is written in the EPUB.
+    let shown = row.shown.as_ref().or(tags.as_ref().filter(|_| row.media == Media::Book && work.files.iter().any(|f| media::ext(&f.path) == "epub") && library.corrects(&work, row.media).is_ok()));
     let sure = matcher::sure(&candidates).map(|c| &c.meta).or_else(|| matcher::namesakes(&candidates).map(|n| n.0));
     // A comic only needs its series, and here the folder and the files agree on that.
     let filed = row.media == Media::Comic && row.files.iter().all(|f| f.path.rsplit('/').nth(1).is_some_and(|d| media::plain(d) == media::plain(&row.name)));
     let state = if sure.is_some() { "sure" } else if filed { "set" } else { "unsure" };
     let meta = sure.or(tags.as_ref()).unwrap_or(&row.meta);
-    app.db.lock().execute("UPDATE shelf SET meta = ?2, candidates = ?3, state = ?4 WHERE id = ?1 AND state = 'new'", params![row.id, db::text(meta), db::text(&candidates), state])?;
+    app.db.lock().execute("UPDATE shelf SET meta = ?2, candidates = ?3, state = ?4, shown = ?5 WHERE id = ?1 AND state = 'new'", params![row.id, db::text(meta), db::text(&candidates), state, shown.map(db::text)])?;
     Ok(())
 }
 
@@ -239,6 +254,8 @@ fn plan(app: &App, o: &Order, row: ShelfRow, libraries: &[Conn], held: &HashSet<
     let mut p = Plan { row, meta, to: vec![], there, stays: vec![], not: None };
     if busy.contains(&p.row.id) {
         p.not = Some("It is on its way already.".into());
+    } else if o.moves && app.library(p.row.library_id)?.asks(p.row.media) {
+        p.not = Some("A recording leaves Tandem as a new file, so the original must not be deleted. Copy it instead.".into());
     } else if fits.is_empty() {
         p.not = Some(if p.there.is_empty() { format!("None of these libraries takes {}s.", p.row.media.word()) } else { format!("{} has it already.", p.there.join(" and ")) });
     }

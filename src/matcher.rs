@@ -142,8 +142,11 @@ pub fn rank(found: Vec<(String, Meta)>, tags: Option<&Meta>, names: &[Meta], med
     out.sort_by(|a, b| b.score.total_cmp(&a.score));
     let mut kept: Vec<Candidate> = vec![];
     for c in out {
-        if !kept.iter().any(|k| same(&k.meta, &c.meta)) {
-            kept.push(c);
+        match kept.iter_mut().find(|k| same(&k.meta, &c.meta)) {
+            None => kept.push(c),
+            // The same book from another lookup, which may know its series.
+            Some(k) if k.meta.series.is_empty() => (k.meta.series, k.meta.number) = (c.meta.series, c.meta.number),
+            Some(_) => {}
         }
     }
     kept.truncate(8);
@@ -160,13 +163,27 @@ pub fn closest(said: &Meta, all: &[Meta]) -> Vec<(usize, f64, &'static str)> {
     out
 }
 
+/// The only book of that name among the answers, for something that doesn't say who wrote it.
+pub fn only(c: &[Candidate]) -> Option<&Candidate> {
+    let mut named = c.iter().filter(|c| c.source != "The file" && c.score >= 0.7 && !c.meta.authors.is_empty());
+    let first = named.next()?;
+    named.all(|c| authors(&c.meta.authors, &first.meta.authors) > 0.85).then_some(first)
+}
+
 /// Whether a lookup that found `found` agrees that there is such a book.
 pub fn confirms(found: &[(String, Meta)], said: &Meta, media: Media) -> Option<(String, Meta)> {
-    found.iter().map(|(s, m)| {
+    let mut good: Vec<_> = found.iter().map(|(s, m)| {
         let mut m = m.clone();
         tidy_title(&mut m, media);
         (fit(&m, said, media).0, s, m)
-    }).filter(|f| f.0 >= SURE).max_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, s, m)| (s.clone(), m))
+    }).filter(|f| f.0 >= SURE).collect();
+    good.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let series = good.iter().find(|f| !f.2.series.is_empty()).map(|f| (f.2.series.clone(), f.2.number.clone()));
+    let (_, source, mut m) = good.into_iter().next()?;
+    if m.series.is_empty() && let Some(s) = series {
+        (m.series, m.number) = s;
+    }
+    Some((source.clone(), m))
 }
 
 fn same(a: &Meta, b: &Meta) -> bool {
@@ -226,6 +243,9 @@ mod tests {
         let (c, s) = ask("dune", None, &dune, Media::Book);
         assert_eq!((s, c[0].meta.title.as_str(), c[0].why.as_str()), (None, "Dune", "Same title"));
         assert!(ask("Dune - Frank Herbert", None, &dune, Media::Book).1.is_some());
+        assert!(only(&c).is_none(), "two people wrote a “Dune”");
+        assert_eq!(only(&ask("dune", None, &dune[..2], Media::Book).0).unwrap().meta.title, "Dune");
+        assert!(only(&ask("scan0001", None, &dune, Media::Book).0).is_none());
         assert!(ask("scan0001", None, &dune, Media::Book).1.is_none());
         assert!(ask("anything", None, &[], Media::Book).0.is_empty());
         // Wrong tags must not win on their own.

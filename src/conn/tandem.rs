@@ -17,7 +17,7 @@ pub static TYPE: Type = Type {
     label: "TAN",
     about: "Uploads e-books to be read aloud, and adds audiobooks to the e-book they belong to.",
     media: &[Media::Audiobook, Media::Book],
-    fields: &[field("url", "Address", Input::Url).hint("Such as https://tandem.example.com").needed(), field("key", "Token", Input::Secret).hint("It must belong to an admin").needed(), field("username", "User name", Input::Text).hint("Only to copy books out of Tandem, which asks for a password there"), field("password", "Password", Input::Secret)],
+    fields: &[field("url", "Address", Input::Url).hint("Such as https://tandem.example.com").needed(), field("key", "Token", Input::Secret).hint("It must belong to an admin").needed(), field("username", "User name", Input::Text).hint("Only for a Tandem older than 0.11, which asks for a password when books are copied out of it"), field("password", "Password", Input::Secret)],
     open: |s, http| Ok(Open::Library(Arc::new(Tandem { http: http.clone(), url: s.url("url")?, key: s.get("key").into(), username: s.get("username").into(), password: s.get("password").into() }))),
 };
 
@@ -44,6 +44,12 @@ fn id(work: &Work) -> Result<&str> {
     Ok(id)
 }
 
+/// Whether this is the recording of a book, and not the book.
+fn recording(work: &Work) -> bool {
+    work.files.first().is_some_and(|f| media::is_audio(&f.path))
+}
+const ELSEWHERE: &str = "Porterr doesn’t delete recordings from Tandem, since their copy is a new file. Remove it on the page of the book in Tandem.";
+
 fn ready(b: &Value) -> bool {
     b["status"].as_str().is_none_or(|s| s == "ready")
 }
@@ -65,8 +71,49 @@ impl Tandem {
         Ok(v["books"].as_array_mut().map(std::mem::take).unwrap_or_default())
     }
     async fn patch(&self, id: &str, details: &Value) -> Result<()> {
-        send("Tandem", self.http.patch(format!("{}/api/v1/books/{id}", self.url)).bearer_auth(&self.key).json(details)).await?;
+        // Every version has it here. Newer ones also have it next to the other things about a book.
+        send("Tandem", self.http.patch(format!("{}/api/v1/admin/books/{id}", self.url)).bearer_auth(&self.key).json(details)).await?;
         Ok(())
+    }
+
+    /// Whether it makes files of its recordings for other programs, which it does since 0.11.
+    async fn hands_out(&self) -> Result<bool> {
+        let v: Value = send("Tandem", self.http.get(format!("{}/api/v1/info", self.url))).await?.json().await.context("Something answered at this address, but it isn’t Tandem")?;
+        let mut parts = v["api_version"].as_str().unwrap_or_default().split('.').map(|n| n.parse::<u32>().unwrap_or(0));
+        Ok((parts.next().unwrap_or(0), parts.next().unwrap_or(0)) >= (1, 11))
+    }
+
+    /// Has Tandem make one file of a recording, which takes minutes, and returns its address and size.
+    async fn export(&self, id: &str) -> Result<(String, u64)> {
+        let json = async |r: reqwest::RequestBuilder| -> Result<Value> { send("Tandem", r.bearer_auth(&self.key)).await?.json().await.context("Tandem sent an answer Porterr can’t read") };
+        ensure!(self.hands_out().await?, "This Tandem can’t hand out recordings yet. Update it to 0.11 or newer, then try again.");
+        let imports = json(self.http.get(format!("{}/api/v1/admin/books/{id}/audiobook", self.url))).await?;
+        let recordings: Vec<&str> = imports["imports"].as_array().into_iter().flatten().filter(|i| i["state"] == "done").filter_map(|i| i["profile_id"].as_str()).collect();
+        let at = format!("{}/api/v1/books/{id}/exports", self.url);
+        let end = tokio::time::Instant::now() + Duration::from_secs(6 * 3600);
+        let (mut voice, mut asked) = (None, false);
+        loop {
+            let v = json(self.http.get(&at)).await?;
+            if voice.is_none() {
+                voice = v["voices"].as_array().into_iter().flatten().filter_map(|v| v["profile_id"].as_str()).find(|p| recordings.contains(p)).map(str::to_owned);
+            }
+            let voice = voice.as_deref().context("Tandem has no finished recording of this book.")?;
+            // There is one at a time for each book, and it may be of another voice.
+            match v["exports"].as_array().into_iter().flatten().find(|e| e["kind"] == "m4b") {
+                Some(e) if e["state"] == "running" => {}
+                Some(e) if e["profile_id"] == voice && e["state"] == "done" => {
+                    let file = e["file_url"].as_str().filter(|u| u.starts_with("/api/")).context("Tandem doesn’t say where the file is.")?;
+                    return Ok((format!("{}{file}", self.url), e["bytes"].as_u64().unwrap_or(0)));
+                }
+                Some(e) if e["profile_id"] == voice && asked => bail!("Tandem couldn’t make a file of this recording. {}", e["error"].as_str().unwrap_or_default()),
+                _ => {
+                    json(self.http.post(&at).json(&json!({ "kind": "m4b", "profile_id": voice }))).await?;
+                    asked = true;
+                }
+            }
+            ensure!(tokio::time::Instant::now() < end, "Tandem is still making the file after six hours.");
+            tokio::time::sleep(Duration::from_secs(if cfg!(debug_assertions) { 1 } else { 4 })).await;
+        }
     }
 
     /// Adds a recording to an e-book: exactly the files that were chosen, or none.
@@ -122,7 +169,7 @@ impl Tandem {
 impl Library for Tandem {
     async fn test(&self) -> Result<String> {
         send("Tandem", self.http.get(format!("{}/api/v1/books", self.url)).bearer_auth(&self.key)).await?.json::<serde_json::Value>().await.context("Something answered at this address, but it isn’t Tandem")?;
-        Ok("Connected".into())
+        if self.hands_out().await? { Ok("Connected".into()) } else { Ok("Connected. Books can be copied out of this Tandem with a user name and password, and recordings once it is 0.11 or newer".into()) }
     }
     fn preview(&self, work: &Work, _: &Meta, media: Media) -> Result<Vec<String>> {
         if media == Media::Audiobook {
@@ -170,7 +217,8 @@ impl Library for Tandem {
         media != Media::Audiobook
     }
 
-    fn corrects(&self, _: &Work, _: Media) -> Result<String> {
+    fn corrects(&self, _: &Work, media: Media) -> Result<String> {
+        ensure!(media != Media::Audiobook, "Tandem calls a recording what its e-book is called. Correct the e-book instead.");
         Ok("Changes it in Tandem".into())
     }
     async fn correct(&self, work: &Work, meta: &Meta, _: Media, _: &str) -> Result<Value> {
@@ -192,6 +240,7 @@ impl Library for Tandem {
         Ok(json!({ "book": id, "details": before }))
     }
     async fn discard(&self, work: &Work, _: &str) -> Result<Option<Value>> {
+        ensure!(!recording(work), "{ELSEWHERE}");
         send("Tandem", self.http.delete(format!("{}/api/v1/books/{}", self.url, id(work)?)).bearer_auth(&self.key)).await?;
         Ok(None)
     }
@@ -199,31 +248,58 @@ impl Library for Tandem {
         self.patch(done["book"].as_str().context("no book")?, &done["details"]).await
     }
 
-    async fn list(&self, media: &[Media], _: &[PathBuf]) -> Result<Vec<Held>> {
-        // Recordings are part of a book there, so only books are listed.
-        if !media.contains(&Media::Book) {
-            return Ok(vec![]);
-        }
-        Ok(self.books().await?.iter().filter(|b| ready(b)).filter_map(|b| {
+    async fn list(&self, ours: &[Media], _: &[PathBuf]) -> Result<Vec<Held>> {
+        let books = self.books().await?;
+        // Those that can't be copied from there would only be in the way.
+        let recordings = ours.contains(&Media::Audiobook) && books.iter().any(|b| b["has_audiobook"] == true) && self.hands_out().await?;
+        let mut out = vec![];
+        for b in books.iter().filter(|b| ready(b)) {
             let meta = details(b);
-            let (id, title) = (b["id"].as_str().unwrap_or_default().to_owned(), meta.title.clone());
-            let work = Work { name: title.clone(), files: vec![WorkFile { path: format!("{id}/{}.epub", crate::layout::clean(&title)), size: 0 }] };
-            (!id.is_empty() && !title.is_empty()).then(|| Held { shelved: Shelved { media: Media::Book, key: id, work }, meta: Some(meta) })
-        }).collect())
+            let id = b["id"].as_str().unwrap_or_default();
+            if id.is_empty() || meta.title.is_empty() {
+                continue;
+            }
+            for (media, end) in [(Media::Book, "epub"), (Media::Audiobook, "m4b")] {
+                if if media == Media::Book { ours.contains(&media) } else { recordings && b["has_audiobook"] == true } {
+                    let work = Work { name: meta.title.clone(), files: vec![WorkFile { path: format!("{id}/{}.{end}", crate::layout::clean(&meta.title)), size: 0 }] };
+                    out.push(Held { shelved: Shelved { media, key: id.to_owned(), work }, meta: Some(meta.clone()), shown: None, unseen: false });
+                }
+            }
+        }
+        Ok(out)
     }
     async fn fetch(&self, work: &Work, scratch: &Path) -> Result<PathBuf> {
-        ensure!(!self.username.is_empty() && !self.password.is_empty(), "Tandem only hands out its files for a user name and password. Add them to the Tandem connection.");
+        let id = id(work)?;
         let to = inside(scratch, &work.files[0].path)?;
         tokio::fs::create_dir_all(to.parent().context("no folder")?).await?;
-        let mut r = send("Tandem", self.http.get(format!("{}/opds/books/{}/download", self.url, id(work)?)).basic_auth(&self.username, Some(&self.password)).timeout(Duration::from_secs(1800))).await?;
+        let (mut r, size) = if recording(work) {
+            let (url, size) = self.export(id).await?;
+            (send("Tandem", self.http.get(url).bearer_auth(&self.key).timeout(Duration::from_secs(6 * 3600))).await?, size)
+        } else {
+            let long = Duration::from_secs(1800);
+            let r = self.http.get(format!("{}/api/v1/books/{id}/epub", self.url)).bearer_auth(&self.key).timeout(long).send().await;
+            let r = match r {
+                // Before 0.11 it only had them in its catalogue.
+                Ok(r) if matches!(r.status().as_u16(), 404 | 405) && !self.hands_out().await? => {
+                    ensure!(!self.username.is_empty() && !self.password.is_empty(), "This Tandem only hands out its books for a user name and password. Add them to the Tandem connection, or update Tandem to 0.11 or newer.");
+                    send("Tandem", self.http.get(format!("{}/opds/books/{id}/download", self.url)).basic_auth(&self.username, Some(&self.password)).timeout(long)).await?
+                }
+                r => super::check("Tandem", r).await?,
+            };
+            (r, 0)
+        };
         let mut file = tokio::fs::File::create(&to).await?;
+        let mut got = 0;
         while let Some(c) = r.chunk().await.context("Tandem stopped in the middle of the book")? {
+            got += c.len() as u64;
             tokio::io::AsyncWriteExt::write_all(&mut file, &c).await?;
         }
+        ensure!(size == 0 || got == size, "Tandem stopped in the middle of the recording. Try again.");
         file.sync_all().await?;
         Ok(scratch.to_owned())
     }
     async fn remove(&self, work: &Work, files: &[String]) -> Result<()> {
+        ensure!(!recording(work), "{ELSEWHERE}");
         if !files.is_empty() {
             send("Tandem", self.http.delete(format!("{}/api/v1/books/{}", self.url, id(work)?)).bearer_auth(&self.key)).await?;
         }

@@ -69,6 +69,25 @@ fn is_epub(path: &str) -> bool {
     matches!(media::ext(path).as_str(), "epub" | "kepub")
 }
 
+/// Something Audiobookshelf lists, by its path in the library: a folder, or a file right in it.
+struct AbsItem {
+    id: String,
+    at: String,
+    meta: Meta,
+}
+fn abs_find<'a>(items: &'a [AbsItem], work: &Work) -> Option<&'a AbsItem> {
+    // It sees the folder under another path, so compare the part below it.
+    let first = &work.files.first()?.path;
+    items.iter().filter(|i| !i.at.is_empty() && first.strip_prefix(&i.at).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))).max_by_key(|i| i.at.len())
+}
+/// Its short form names authors and series in one text each: “Dune #2, Other #1”.
+fn abs_meta(m: &Value) -> Meta {
+    let text = |k: &str| m[k].as_str().unwrap_or_default().trim().to_owned();
+    let series = text("seriesName");
+    let (series, number) = series.split_once(" #").map_or((series.as_str(), ""), |(s, n)| (s, n.split(',').next().unwrap_or_default().trim()));
+    Meta { title: text("title"), authors: text("authorName").split(", ").map(str::to_owned).filter(|a| !a.is_empty()).collect(), series: series.into(), number: number.into(), year: text("publishedYear"), narrator: text("narratorName"), language: text("language"), asin: text("asin"), isbn: text("isbn"), ..Meta::default() }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum App {
     None,
@@ -135,22 +154,27 @@ impl Folder {
     fn abs(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
         self.http.request(method, format!("{}/api/{path}", self.url)).bearer_auth(&self.key)
     }
-    /// What Audiobookshelf calls the item that holds these files.
-    async fn abs_item(&self, work: &Work) -> Result<String> {
-        let first = &work.files.first().context("It has no files")?.path;
+    /// Everything Audiobookshelf lists.
+    async fn abs_items(&self) -> Result<Vec<AbsItem>> {
+        let mut out = vec![];
         for library in self.libraries().await? {
-            let v: Value = send("Audiobookshelf", self.abs(reqwest::Method::GET, &format!("libraries/{library}/items?limit=0&minified=1"))).await?.json().await?;
-            // It sees the folder under another path, so compare the part below it.
-            let mut fits: Vec<(usize, &str)> = v["results"].as_array().into_iter().flatten().filter_map(|i| {
-                let rel = i["relPath"].as_str()?.trim_matches('/');
-                (!rel.is_empty() && (first == rel || first.starts_with(&format!("{rel}/")))).then_some((rel.len(), i["id"].as_str()?))
-            }).collect();
-            fits.sort_unstable();
-            if let Some((_, id)) = fits.pop() {
-                return Ok(id.to_owned());
-            }
+            let v: Value = send("Audiobookshelf", self.abs(reqwest::Method::GET, &format!("libraries/{library}/items?limit=0&minified=1")).timeout(std::time::Duration::from_secs(120))).await?.json().await.context("Audiobookshelf sent an answer Porterr can’t read")?;
+            out.extend(v["results"].as_array().into_iter().flatten().filter(|i| i["isMissing"] != true).filter_map(|i| Some(AbsItem { id: i["id"].as_str()?.to_owned(), at: i["relPath"].as_str()?.trim_matches('/').to_owned(), meta: abs_meta(&i["media"]["metadata"]) })));
         }
-        anyhow::bail!("Audiobookshelf doesn’t list it. Have it scan the library, then try again.")
+        Ok(out)
+    }
+    /// What Audiobookshelf calls the item that holds these files. It scans first when it doesn't know them.
+    async fn abs_item(&self, work: &Work) -> Result<String> {
+        for n in 0..30 {
+            if let Some(i) = abs_find(&self.abs_items().await?, work) {
+                return Ok(i.id.clone());
+            }
+            if n == 0 {
+                self.after(&[]).await?;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(if cfg!(debug_assertions) { 1 } else { 2 })).await;
+        }
+        anyhow::bail!("Audiobookshelf doesn’t list these files. They are in its folder, and Porterr has asked it to scan. Look at the library there, then try again.")
     }
 
     /// Puts files aside, under names that no app reads. Returns their paths.
@@ -181,7 +205,7 @@ impl Folder {
             App::Stump => self.graphql("{ libraries { nodes { id name } } }", json!({})).await?["libraries"]["nodes"].clone(),
             _ => return Ok(vec![]),
         };
-        let all: Vec<(String, String)> = list.as_array().into_iter().flatten().filter_map(|l| Some((l["id"].as_str()?.to_owned(), l["name"].as_str()?.to_owned()))).collect();
+        let all: Vec<(String, String)> = list.as_array().into_iter().flatten().filter(|l| l["mediaType"] != "podcast").filter_map(|l| Some((l["id"].as_str()?.to_owned(), l["name"].as_str()?.to_owned()))).collect();
         let names = all.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>().join(", ");
         let ids: Vec<_> = all.iter().filter(|(_, n)| self.library.is_empty() || n.eq_ignore_ascii_case(&self.library)).map(|(id, _)| id.clone()).collect();
         ensure!(!ids.is_empty(), "There is no library called “{}”. It has: {names}", self.library);
@@ -230,7 +254,26 @@ impl Library for Folder {
     }
     async fn list(&self, media: &[Media], skip: &[PathBuf]) -> Result<Vec<Held>> {
         let (folder, skip, media) = (self.folder.clone(), skip.to_owned(), media.to_owned());
-        tokio::task::spawn_blocking(move || Ok(shelve(&deliver::walk(&folder, &skip)?, &media).into_iter().map(|shelved| Held { shelved, meta: None }).collect())).await?
+        let mut held: Vec<Held> = tokio::task::spawn_blocking(move || anyhow::Ok(shelve(&deliver::walk(&folder, &skip)?, &media).into_iter().map(|shelved| Held { shelved, meta: None, shown: None, unseen: false }).collect())).await??;
+        if self.by_api() {
+            match self.abs_items().await {
+                Ok(items) => {
+                    for h in &mut held {
+                        h.shown = abs_find(&items, &h.shelved.work).map(|i| i.meta.clone());
+                    }
+                    // When it knows none of them, its library is another folder, and this says nothing.
+                    if items.is_empty() || held.iter().any(|h| h.shown.is_some()) {
+                        for h in held.iter_mut().filter(|h| h.shown.is_none() && h.shelved.media == Media::Audiobook) {
+                            // A scan needs a moment after a delivery.
+                            let changed = h.shelved.work.files.first().and_then(|f| std::fs::metadata(self.folder.join(&f.path)).ok()?.modified().ok()?.elapsed().ok());
+                            h.unseen = changed.is_some_and(|d| d.as_secs() > 180);
+                        }
+                    }
+                }
+                Err(e) => tracing::warn!("Porterr can’t see what Audiobookshelf lists: {e:#}"),
+            }
+        }
+        Ok(held)
     }
     async fn fetch(&self, _: &Work, _: &Path) -> Result<PathBuf> {
         ensure!(self.folder.is_dir(), "The folder {} does not exist, or Porterr can’t see it.", self.folder.display());
@@ -262,10 +305,14 @@ impl Library for Folder {
             let item: Value = send("Audiobookshelf", self.abs(reqwest::Method::GET, &format!("items/{id}?expanded=1"))).await?.json().await?;
             let old = &item["media"]["metadata"];
             let mut new = json!({ "title": meta.title });
-            if !meta.authors.is_empty() {
+            // It may know more than Porterr does, such as a second series. That stays unless it is wrong.
+            let authors: Vec<&str> = old["authors"].as_array().into_iter().flatten().filter_map(|a| a["name"].as_str()).collect();
+            let first = &old["series"][0];
+            let same = first["name"] == meta.series.as_str() && first["sequence"].as_str().unwrap_or_default() == meta.number;
+            if !meta.authors.is_empty() && authors != meta.authors {
                 new["authors"] = meta.authors.iter().map(|a| json!({ "name": a })).collect();
             }
-            if !meta.series.is_empty() {
+            if !meta.series.is_empty() && !same {
                 new["series"] = json!([{ "name": meta.series, "sequence": Some(&meta.number).filter(|n| !n.is_empty()) }]);
             }
             if !meta.year.is_empty() {
@@ -308,7 +355,7 @@ impl Library for Folder {
     }
     async fn discard(&self, work: &Work, mark: &str) -> Result<Option<Value>> {
         // Its entry goes too. Found first, since a scan might get in between.
-        let entry = if self.by_api() { self.abs_item(work).await.ok() } else { None };
+        let entry = if self.by_api() { self.abs_items().await.ok().and_then(|all| abs_find(&all, work).map(|i| i.id.clone())) } else { None };
         let mut files: Vec<String> = work.files.iter().map(|f| f.path.clone()).collect();
         self.put_aside(&files, mark)?;
         // Covers and notes that only made sense beside it
@@ -395,5 +442,22 @@ impl Library for Folder {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_what_audiobookshelf_lists() {
+        let item = |id: &str, at: &str| AbsItem { id: id.into(), at: at.into(), meta: Meta::default() };
+        let items = [item("a", "Dune"), item("b", "Dune Messiah - Frank Herbert (M4B)"), item("c", "Dune_ Book One [B0].m4b"), item("d", "Dune/Two")];
+        let find = |p: &str| abs_find(&items, &Work { name: String::new(), files: vec![media::WorkFile { path: p.into(), size: 1 }] }).map(|i| i.id.as_str());
+        assert_eq!((find("Dune Messiah - Frank Herbert (M4B)/Dune Messiah.m4b"), find("Dune_ Book One [B0].m4b"), find("Dune/x.mp3"), find("Dune/Two/x.mp3")), (Some("b"), Some("c"), Some("a"), Some("d")));
+        assert_eq!((find("Dune 2/x.mp3"), find("Else.m4b")), (None, None));
+        let m = abs_meta(&json!({ "title": "Dune Messiah", "authorName": "Frank Herbert, Bo Reed", "seriesName": "Dune #2, Best Of #1", "publishedYear": null }));
+        assert_eq!((m.series.as_str(), m.number.as_str(), m.authors.len(), m.year.as_str()), ("Dune", "2", 2, ""));
+        assert_eq!(abs_meta(&json!({ "seriesName": "One, Two" })).series, "One, Two");
     }
 }

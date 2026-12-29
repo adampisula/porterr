@@ -349,7 +349,10 @@ async fn deliver(app: &Arc<App>, item: &Item, works: &[WorkRow]) -> Result<()> {
         }
         app.db.set_state(item.id, "done", note.as_deref())?;
         info!("item {}: delivered “{title}”", item.id);
-        app.read_again(all.iter().map(|d| d.library_id).chain(item.from_library.filter(|_| item.moves)));
+        let changed: Vec<i64> = all.iter().map(|d| d.library_id).chain(item.from_library.filter(|_| item.moves)).collect();
+        app.read_again(changed.iter().copied());
+        // Once more when the apps have had time to notice.
+        app.read_later(changed, &[240]);
         if item.from_library.is_some() {
             return Ok(());
         }

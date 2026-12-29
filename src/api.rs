@@ -125,6 +125,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/shelf", get(shelf))
         .route("/api/shelf/{id}", get(shelved))
         .route("/api/shelf/read", post(read_shelf))
+        .route("/api/shelf/scan/{library}", post(scan_shelf))
         .route("/api/shelf/meta", put(name_shelved))
         .route("/api/shelf/plan", post(plan_shelf))
         .route("/api/shelf/send", post(send_shelf))
@@ -191,7 +192,7 @@ async fn state(State(app): State<Arc<App>>, _: User) -> Api<Json<Value>> {
     let mut items = app.db.items("state != 'done' ORDER BY id DESC", &[])?;
     items.extend(app.db.items("state = 'done' ORDER BY done_at DESC LIMIT 6", &[])?);
     let items = items.iter().map(|i| show(&app, i)).collect::<Result<Vec<_>>>()?;
-    let conns: Vec<_> = app.db.conns()?.iter().map(|c| json!({ "id": c.id, "kind": c.kind, "type": c.type_id, "name": c.name, "label": c.label, "media": c.media, "enabled": c.enabled, "receives": c.receives, "error": c.error })).collect();
+    let conns: Vec<_> = app.db.conns()?.iter().map(|c| json!({ "id": c.id, "kind": c.kind, "type": c.type_id, "name": c.name, "label": c.label, "media": c.media, "could": crate::conn::type_of(&c.type_id).map(|t| t.media).unwrap_or_default(), "enabled": c.enabled, "receives": c.receives, "error": c.error })).collect();
     Ok(Json(json!({ "items": items, "connections": conns, "shelf": app.shelf_state()?, "assist": app.assist.beat() })))
 }
 
@@ -453,7 +454,7 @@ async fn search(State(app): State<Arc<App>>, _: User, Json(b): Json<Ask>) -> Api
 
 async fn shelf(State(app): State<Arc<App>>, _: User) -> Api<Json<Value>> {
     let rows = app.db.shelf("1 ORDER BY shelf.id", &[])?;
-    Ok(Json(rows.iter().map(|r| json!({ "id": r.id, "library_id": r.library_id, "media": r.media, "group": crate::shelf::group(r.media, &r.meta), "title": r.meta.title, "author": r.meta.authors.join(", "), "series": r.meta.series, "number": r.meta.number, "cover": r.meta.cover, "size": r.size, "files": r.files.len(), "state": r.state })).collect()))
+    Ok(Json(rows.iter().map(|r| json!({ "id": r.id, "library_id": r.library_id, "media": r.media, "group": crate::shelf::group(r.media, &r.meta), "title": r.meta.title, "author": r.meta.authors.join(", "), "series": r.meta.series, "number": r.meta.number, "cover": r.meta.cover, "size": r.size, "files": r.files.len(), "state": r.state, "unseen": r.unseen })).collect()))
 }
 
 async fn shelved(State(app): State<Arc<App>>, _: User, Path(id): Path<i64>) -> Api<Json<Value>> {
@@ -469,6 +470,13 @@ async fn read_shelf(State(app): State<Arc<App>>, _: User) -> Api<Json<Value>> {
     app.db.lock().execute("UPDATE shelf SET state = 'new' WHERE state = 'unsure'", [])?;
     app.read_all();
     app.changed();
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// Has an app look at its folder.
+async fn scan_shelf(State(app): State<Arc<App>>, _: Admin, Path(id): Path<i64>) -> Api<Json<Value>> {
+    app.library(id).map_err(say)?.after(&[]).await.map_err(say)?;
+    app.read_later(vec![id], &[4, 20, 60, 240]);
     Ok(Json(json!({ "ok": true })))
 }
 

@@ -17,7 +17,6 @@ export function LibraryPage() {
   const [list] = createResource(() => state()?.shelf.version, () => api<Shelved[]>('GET', '/api/shelf'));
   const libraries = createMemo(() => state()?.connections.filter((c) => c.kind === 'library' && c.enabled) ?? []);
   const name = (id: number) => state()?.connections.find((c) => c.id === id)?.name ?? '';
-  const helper = () => admin() && state()?.connections.some((c) => c.kind === 'assistant' && c.enabled);
   const [q, setQ] = createSignal('');
   const [media, setMedia] = createSignal<Media | 'all'>('all');
   const [where, setWhere] = createSignal(0);
@@ -53,11 +52,12 @@ export function LibraryPage() {
   const count = () => titles().filter((t) => t.unclear).length;
   return (
     <Show when={state() && list.latest} fallback={<Skeleton />}>
-      <div class="line head"><h1>Library</h1><Show when={helper()}><A class="link end" href="/library/cleanup"><Broom class="i" aria-hidden="true" />Clean up</A></Show><button class="link" classList={{ end: !helper() }} disabled={!!doing()} onClick={() => act(() => api('POST', '/api/shelf/read', {}))}><Rotate class="i" aria-hidden="true" />Read again</button></div>
+      <div class="line head"><h1>Library</h1><Show when={admin() && titles().length}><A class="link end" href="/library/cleanup"><Broom class="i" aria-hidden="true" />Clean up</A></Show><button class="link" classList={{ end: !admin() || !titles().length }} disabled={!!doing()} onClick={() => act(() => api('POST', '/api/shelf/read', {}))}><Rotate class="i" aria-hidden="true" />Read again</button></div>
       <Show when={libraries().length} fallback={
         <section class="empty"><h2>No libraries yet</h2><p class="muted">Add Audiobookshelf, Kavita, Stump, Tandem or any folder. Porterr then shows what is in it.</p><Show when={admin()}><A class="btn btn-main" href="/connections?add=library">Add library</A></Show></section>}>
         <p class="muted lead" role="status">{plural(titles().length, 'title')} in {plural(libraries().length, 'library', 'libraries')}.{doing() && ` ${doing()}…`}</p>
         <For each={Object.entries(state()!.shelf.errors)}>{([id, e]) => <Note bad><b>{name(Number(id))} could not be read.</b> {e}</Note>}</For>
+        <Unseen rows={list.latest!} />
         <Show when={titles().length} fallback={<Show when={!doing()}><section class="empty"><h2>Nothing in there yet</h2><p class="muted">Files that are already in a library’s folder show up here. To sort an old folder, add it as a plain folder and turn off new downloads for it.</p><Show when={admin()}><A class="btn" href="/connections?add=library">Add library</A></Show></section></Show>}>
           <div class="filters">
             <input class="input" type="search" aria-label="Search your libraries" placeholder="Search by title, author or series" value={q()} onInput={(e) => setQ(e.currentTarget.value)} />
@@ -98,6 +98,23 @@ export function LibraryPage() {
   );
 }
 
+/** Files that lie in an app's folder, but that the app doesn't show, since it hasn't looked there since. */
+function Unseen(p: { rows: Shelved[] }) {
+  const [asked, setAsked] = createSignal<number[]>([]);
+  const libraries = () => state()?.connections.filter((c) => p.rows.some((r) => r.unseen && r.library_id === c.id)) ?? [];
+  const scan = async (id: number, name: string) => { if (await act(() => api('POST', `/api/shelf/scan/${id}`, {}))) { setAsked([...asked(), id]); toast(`${name} is scanning its folder.`); } };
+  return (
+    <For each={libraries()}>{(l) => {
+      const names = () => p.rows.filter((r) => r.unseen && r.library_id === l.id).map((r) => r.title);
+      return (
+        <Note><b>{l.name} doesn’t show {plural(names().length, 'audiobook')} yet:</b> {names().slice(0, 4).join(', ')}{names().length > 4 && ` and ${names().length - 4} more`}. The files are in its folder, but it hasn’t scanned that since they arrived.
+          <Show when={admin()}> <button class="link" disabled={asked().includes(l.id)} onClick={() => scan(l.id, l.name)}>{asked().includes(l.id) ? 'Scanning' : 'Scan now'}</button></Show>
+        </Note>
+      );
+    }}</For>
+  );
+}
+
 /** What a title is and where its files are. */
 function Details(p: { title: Title | null; close: () => void; send: (t: Title) => void }) {
   const [rows] = createResource(() => p.title, (t) => Promise.all(t.rows.map((r) => api<ShelvedFull>('GET', `/api/shelf/${r.id}`))));
@@ -121,7 +138,7 @@ function Details(p: { title: Title | null; close: () => void; send: (t: Title) =
             <Show when={admin()}><div class="field"><label class="check"><input type="checkbox" checked={apps()} onChange={(e) => setApps(e.currentTarget.checked)} />Change it in the apps too</label><small>In Audiobookshelf and Tandem by their settings, elsewhere inside the EPUB file. For other files Porterr says what to do.</small></div></Show>
             <p class="sub">{admin() ? 'Otherwise this only changes' : 'Saving changes'} what Porterr calls it. To rename the files, move it into the library it is in.</p>
             <For each={all()}>{(r) => (
-              <div><b>{name(r.library_id)}</b>
+              <div><b>{name(r.library_id)}</b><Show when={p.title?.rows.find((x) => x.id === r.id)?.unseen}><span class="sub"> hasn’t scanned these files yet</span></Show>
                 <details><summary>{plural(r.files.length, 'file')}{r.size ? `, ${bytes(r.size)}` : ''}</summary><ul class="files"><For each={r.files}>{(f) => <li class="wrap">{r.folder ? `${r.folder}/${f.path}` : f.path.split('/').pop()}</li>}</For></ul></details>
               </div>
             )}</For>
@@ -144,6 +161,7 @@ function Send(p: { titles: Title[] | null; from: number; close: () => void; sent
   const [trust, setTrust] = createSignal(false);
   const [busy, setBusy] = createSignal(false);
   const libraries = () => state()?.connections.filter((c) => c.kind === 'library' && c.enabled) ?? [];
+  const types = () => [...new Set(rows().map((r) => mediaPlural[r.media].toLowerCase()))].join(' or ');
   const lib = (id: number) => libraries().find((l) => l.id === id);
   const homes = createMemo(() => libraries().filter((l) => p.titles?.some((t) => t.rows.some((r) => r.library_id === l.id))));
   createEffect(on(() => p.titles, (t) => {
@@ -155,6 +173,8 @@ function Send(p: { titles: Title[] | null; from: number; close: () => void; sent
   const rows = createMemo(() => (p.titles ?? []).flatMap((t) => { const home = t.rows.some((r) => r.library_id === from()) ? from() : t.rows[0].library_id; return t.rows.filter((r) => r.library_id === home); }));
   const sources = createMemo(() => [...new Set(rows().map((r) => r.library_id))]);
   const fits = createMemo(() => libraries().filter((l) => rows().some((r) => l.media.includes(r.media)) && (moves() || sources().some((s) => s !== l.id))));
+  // Apps that could take it, if their connection said so.
+  const could = createMemo(() => libraries().filter((l) => !fits().includes(l) && !sources().includes(l.id) && rows().some((r) => l.could.includes(r.media) && !l.media.includes(r.media))));
   const targets = createMemo(() => to().filter((id) => fits().some((l) => l.id === id)));
   const order = createMemo(() => (p.titles && targets().length ? { ids: rows().map((r) => r.id), to: targets(), moves: moves(), trust: trust() } : null));
   const [plan] = createResource(order, (o) => api<Planned[]>('POST', '/api/shelf/plan', o));
@@ -181,11 +201,12 @@ function Send(p: { titles: Title[] | null; from: number; close: () => void; sent
         <label class="field"><span>From</span><select class="input" onChange={(e) => setFrom(Number(e.currentTarget.value))}><For each={homes()}>{(l) => <option value={l.id} selected={from() === l.id}>{l.name}</option>}</For></select><Show when={sources().length > 1}><small>What it doesn’t have comes from the library that does</small></Show></label>
       </Show>
       <div class="field"><span>To</span>
-        <Show when={fits().length} fallback={<p class="muted">No other library takes {[...new Set(rows().map((r) => mediaPlural[r.media].toLowerCase()))].join(' or ')}. Add one under Connections.</p>}>
+        <Show when={fits().length} fallback={<p class="muted">No other library takes {types()}.<Show when={!could().length}> Add one under Connections.</Show></p>}>
           <div class="checks column"><For each={fits()}>{(l) => (
             <label class="check"><input type="checkbox" checked={to().includes(l.id)} onChange={(e) => setTo(e.currentTarget.checked ? [...to(), l.id] : to().filter((x) => x !== l.id))} /><span>{l.name}<Show when={sources().includes(l.id) && moves()}><span class="sub"> renames the files to its layout</span></Show></span></label>
           )}</For></div>
         </Show>
+        <Show when={could().length}><small>{could().map((l) => l.name).join(' and ')} can take {types()} too. {admin() ? <>Tick that type in <A class="more" href="/connections">its connection</A>.</> : 'An admin can turn that on.'}</small></Show>
       </div>
       <Show when={moves()}>
         <Note>The originals are deleted once every copy is there and has been compared with them. Files that no library takes stay where they are.

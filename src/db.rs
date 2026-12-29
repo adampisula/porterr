@@ -50,6 +50,14 @@ CREATE TABLE suggestions (
   state TEXT NOT NULL DEFAULT 'open', result TEXT, undo TEXT, created_at INTEGER NOT NULL, done_at INTEGER);
 ";
 
+/// What an app shows for the files in its folder, to compare it with what they are. Porterr looks at
+/// everything once more, since it didn't note that before.
+const SCHEMA_4: &str = "
+ALTER TABLE shelf ADD COLUMN shown TEXT;
+ALTER TABLE shelf ADD COLUMN unseen INTEGER NOT NULL DEFAULT 0;
+UPDATE shelf SET state = 'new' WHERE state IN ('sure', 'unsure');
+";
+
 pub struct Db(Mutex<Connection>);
 
 /// Tokens and sessions are random, so a plain hash protects them.
@@ -116,6 +124,16 @@ pub struct ShelfRow {
     pub candidates: Vec<Candidate>,
     /// new (not looked up yet), sure, unsure, or set by a person, a delivery or the app.
     pub state: String,
+    /// What the app or the file itself says, where that is known apart from `meta`.
+    pub shown: Option<Meta>,
+    /// Whether the app hasn't noticed these files in its folder.
+    pub unseen: bool,
+}
+impl ShelfRow {
+    /// The details that people see in the app now.
+    pub fn current(&self) -> &Meta {
+        self.shown.as_ref().filter(|m| !m.title.is_empty()).unwrap_or(&self.meta)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -208,7 +226,7 @@ fn work_row(r: &Row) -> rusqlite::Result<WorkRow> {
     Ok(WorkRow { id: r.get("id")?, name: r.get("name")?, files: json(r.get("files")?), candidates: json(r.get("candidates")?), meta: r.get::<_, Option<String>>("meta")?.and_then(|s| serde_json::from_str(&s).ok()), state: r.get("state")?, recording: r.get::<_, Option<String>>("recording")?.and_then(|s| serde_json::from_str(&s).ok()) })
 }
 fn shelf_row(r: &Row) -> rusqlite::Result<ShelfRow> {
-    Ok(ShelfRow { id: r.get("id")?, library_id: r.get("library_id")?, media: Media::parse(&r.get::<_, String>("media")?).unwrap_or(Media::Book), name: r.get("name")?, files: json(r.get("files")?), size: r.get::<_, i64>("size")? as u64, meta: json(r.get("meta")?), candidates: json(r.get("candidates")?), state: r.get("state")? })
+    Ok(ShelfRow { id: r.get("id")?, library_id: r.get("library_id")?, media: Media::parse(&r.get::<_, String>("media")?).unwrap_or(Media::Book), name: r.get("name")?, files: json(r.get("files")?), size: r.get::<_, i64>("size")? as u64, meta: json(r.get("meta")?), candidates: json(r.get("candidates")?), state: r.get("state")?, shown: r.get::<_, Option<String>>("shown")?.and_then(|s| serde_json::from_str(&s).ok()), unseen: r.get("unseen")? })
 }
 fn delivery_row(r: &Row) -> rusqlite::Result<DeliveryRow> {
     Ok(DeliveryRow { id: r.get("id")?, library_id: r.get("library_id")?, name: r.get("name")?, label: r.get("label")?, state: r.get("state")?, progress: r.get("progress")?, paths: json(r.get("paths")?), picks: json(r.get("picks")?), error: r.get("error")?, conflict: r.get("conflict")?, done_at: r.get("done_at")? })
@@ -223,10 +241,10 @@ impl Db {
             c.execute_batch(&format!("BEGIN; {SCHEMA} PRAGMA user_version = 1; COMMIT;"))?;
         }
         let before = path.with_extension(format!("v{version}.db"));
-        if (1..3).contains(&version) && !before.exists() {
+        if (1..4).contains(&version) && !before.exists() {
             c.execute("VACUUM INTO ?1", [before.display().to_string()])?;
         }
-        for (n, schema) in [(2, SCHEMA_2), (3, SCHEMA_3)] {
+        for (n, schema) in [(2, SCHEMA_2), (3, SCHEMA_3), (4, SCHEMA_4)] {
             if version < n {
                 c.execute_batch(&format!("BEGIN; {schema} PRAGMA user_version = {n}; COMMIT;"))?;
             }

@@ -263,8 +263,12 @@ pub trait Assistant: Send + Sync {
 /// Something a library holds.
 pub struct Held {
     pub shelved: Shelved,
-    /// What the app itself says it is.
+    /// What the app itself says it is, when that settles it.
     pub meta: Option<Meta>,
+    /// What the app shows for these files, which may well be wrong.
+    pub shown: Option<Meta>,
+    /// Whether they are in its folder, but the app doesn't know them.
+    pub unseen: bool,
 }
 
 #[derive(Debug, Clone)]

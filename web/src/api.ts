@@ -20,10 +20,10 @@ export type Item = {
   from_library: number | null; from_name: string | null; moves: boolean;
 };
 /** A title in a library, short for the list and in full. */
-export type Shelved = { id: number; library_id: number; media: Media; group: string; title: string; author: string; series: string; number: string; cover: string; size: number; files: number; state: 'new' | 'sure' | 'unsure' | 'set' };
+export type Shelved = { id: number; library_id: number; media: Media; group: string; title: string; author: string; series: string; number: string; cover: string; size: number; files: number; state: 'new' | 'sure' | 'unsure' | 'set'; unseen: boolean };
 export type ShelvedFull = { id: number; library_id: number; media: Media; name: string; files: { path: string; size: number }[]; size: number; meta: Meta; candidates: Candidate[]; state: Shelved['state']; folder: string | null };
 export type Kind = 'client' | 'library' | 'lookup' | 'notifier' | 'assistant';
-export type ConnInfo = { id: number; kind: Kind; type: string; name: string; label: string; media: Media[]; enabled: boolean; receives: boolean; error: string | null };
+export type ConnInfo = { id: number; kind: Kind; type: string; name: string; label: string; media: Media[]; could: Media[]; enabled: boolean; receives: boolean; error: string | null };
 export type Conn = ConnInfo & { settings: Record<string, string | boolean>; secrets: string[]; checked_at: number | null };
 export type Field = { key: string; label: string; input: 'text' | 'url' | 'secret' | 'toggle' | 'layout' | 'folder'; hint: string; default: string; required: boolean; media: Media | null };
 export type ConnType = { id: string; kind: Kind; name: string; label: string; about: string; media: Media[]; fields: Field[] };

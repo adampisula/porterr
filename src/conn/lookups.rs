@@ -71,7 +71,7 @@ async fn json_of(who: &str, r: reqwest::RequestBuilder) -> Result<Value> {
 #[async_trait]
 impl Lookup for OpenLibrary {
     async fn search(&self, q: &Query) -> Result<Vec<Meta>> {
-        let mut query = vec![("fields", "title,author_name,first_publish_year,cover_i"), ("limit", "8"), ("title", q.title.as_str())];
+        let mut query = vec![("fields", "title,author_name,first_publish_year,cover_i,series_name,series_position"), ("limit", "8"), ("title", q.title.as_str())];
         if !q.author.is_empty() {
             query.push(("author", &q.author));
         }
@@ -80,8 +80,15 @@ impl Lookup for OpenLibrary {
             .as_array()
             .into_iter()
             .flatten()
-            .map(|d| Meta {
+            .map(|d| {
+                // The first with a number. The others are often lists of prizes and editions.
+                let (series, number) = d["series_name"].as_array().into_iter().flatten().zip(d["series_position"].as_array().into_iter().flatten()).map(|(s, n)| (text(s), text(n))).find(|(s, n)| !s.is_empty() && n.parse::<f64>().is_ok()).unwrap_or_default();
+                (d, series, number)
+            })
+            .map(|(d, series, number)| Meta {
                 title: text(&d["title"]),
+                series,
+                number,
                 // Later names are often translators and editors.
                 authors: d["author_name"].as_array().into_iter().flatten().map(text).take(2).collect(),
                 year: text(&d["first_publish_year"]),
@@ -105,7 +112,8 @@ impl Lookup for Audible {
             .into_iter()
             .flatten()
             .map(|p| {
-                let series = &p["series"][0];
+                // Its own series rather than a larger or a smaller one: “Dune”, not “The Dune Sequence”.
+                let series = p["series"].as_array().into_iter().flatten().min_by_key(|s| (text(&s["sequence"]).is_empty(), text(&s["title"]).chars().count())).unwrap_or(&Value::Null);
                 // Positions such as "1-3" or "2, Dramatized" keep their first number.
                 let number: String = text(&series["sequence"]).chars().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit() || *c == '.').collect();
                 Meta {

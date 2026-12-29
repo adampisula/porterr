@@ -4,11 +4,11 @@ import { type Media, type Meta, act, admin, ago, api, mediaName, plural, state }
 import { Cover, Note, Skeleton } from './ui';
 
 type Kind = 'correct' | 'remove' | 'move' | 'copy' | 'advise';
-type Titled = { id: number; media: Media; title: string; author: string; series: string; cover: string; year: string; library: string; label: string; files: number; size: number; path: string | null };
+type Titled = { id: number; media: Media; title: string; author: string; series: string; cover: string; year: string; unseen: boolean; library: string; label: string; files: number; size: number; path: string | null };
 type How = { label: string; library: string; text: string; by_hand?: boolean; final?: boolean };
 type Suggestion = {
   id: number; kind: Kind; why: string; state: 'open' | 'doing' | 'done' | 'failed'; result: string | null; undo: boolean; titles: Titled[];
-  meta: Meta | null; checked: string | null; to: { label: string; library: string } | null; keep: Titled | null; how: How[]; paths: string[];
+  meta: Meta | null; checked: string | null; guess: boolean; to: { label: string; library: string } | null; keep: Titled | null; how: How[]; paths: string[];
 };
 type Run = { done: number; of: number; working: boolean; error: string | null; at: number };
 type View = { assistant: { name: string; type: string; url: string | null; model: string | null } | null; run: Run | null; suggestions: Suggestion[] };
@@ -17,7 +17,7 @@ const groups: { kind: Kind; title: string; one: string; again: string; all?: str
   { kind: 'correct', title: 'Wrong or missing details', one: 'Correct it', again: 'Correct it', all: 'Correct all' },
   { kind: 'remove', title: 'There twice', one: 'Remove', again: 'Remove' },
   { kind: 'move', title: 'In the wrong place', one: 'Move it', again: 'Move it' },
-  { kind: 'copy', title: 'Missing in a library', one: 'Copy it', again: 'Copy it', all: 'Copy all' },
+  { kind: 'copy', title: 'Of use in another library', one: 'Copy it', again: 'Copy it', all: 'Copy all' },
   { kind: 'advise', title: 'Worth knowing', one: '', again: '' },
 ];
 const host = (url: string | null) => { try { return new URL(url!).host; } catch { return 'your model server'; } };
@@ -40,21 +40,19 @@ export function CleanupPage() {
       <h1>Clean up</h1>
       <Show when={admin()} fallback={<p class="muted">Only an admin can change what the libraries hold.</p>}>
         <Show when={view.latest} fallback={<Show when={view.error} fallback={<Skeleton />}><Note bad>{(view.error as Error).message}</Note></Show>}>
-          <Show when={view.latest!.assistant} fallback={
-            <section class="empty"><h2>No assistant yet</h2><p class="muted">A language model can look through your libraries for wrong names, duplicates and gaps. Use one on your own network, or Claude.</p><A class="btn btn-main" href="/connections?add=assistant">Add assistant</A></section>}>
-            {(who) => (
               <section>
-                <p class="muted lead">{who().name} looks at titles, authors and file names, and suggests what to change. They are sent to {who().type === 'claude' ? 'Anthropic' : host(who().url)}, the files themselves are not. Nothing changes until you say so.</p>
+                <p class="muted lead">Porterr compares names and details with your lookups, and looks for copies, gaps and recordings that another library is missing. Nothing changes until you say so.</p>
+                <Show when={view.latest!.assistant} fallback={<p class="muted lead">A language model can find more, such as misspelled titles, and look for what you ask. <A class="more" href="/connections?add=assistant">Add an assistant</A></p>}>
+                  {(who) => <p class="muted lead">Then {who().name} looks at the rest. Titles, authors and file names are sent to {who().type === 'claude' ? 'Anthropic' : host(who().url)}, the files themselves are not.</p>}
+                </Show>
                 <form class="wish" onSubmit={(e) => { e.preventDefault(); if (!run()?.working && !busy()) void start(); }}>
-                  <label class="field"><span>What should it look for?<i> optional</i></span><input class="input" maxlength="1000" disabled={!!run()?.working} value={wish()} placeholder="Leave empty for everything, or: copy all comics to Stump" onInput={(e) => setWish(e.currentTarget.value)} /></label>
+                  <Show when={view.latest!.assistant}><label class="field"><span>What should it look for?<i> optional</i></span><input class="input" maxlength="1000" disabled={!!run()?.working} value={wish()} placeholder="Leave empty for everything, or: copy all comics to Stump" onInput={(e) => setWish(e.currentTarget.value)} /></label></Show>
                   <Show when={run()?.working} fallback={<button class="btn btn-main" disabled={busy()}>{run() || any() ? 'Look again' : 'Look through everything'}</button>}><button type="button" class="btn" onClick={() => act(() => api('DELETE', '/api/assist'))}>Stop</button></Show>
                 </form>
                 <Show when={run()?.working}><div role="status" class="gap"><p class="muted">Looked at {run()!.done} of {plural(run()!.of, 'title')}. You can leave this page.</p><div class="bar"><div style={{ width: `${(run()!.done / Math.max(1, run()!.of)) * 100}%` }} /></div></div></Show>
                 <Show when={run()?.error}><div class="gap"><Note bad>{run()!.error}</Note></div></Show>
                 <Show when={run() && !run()!.working && !run()!.error && !any()}><p class="gap">{run()!.done < run()!.of ? `Stopped after ${plural(run()!.done, 'title')}.` : `Looked through ${plural(run()!.of, 'title')} ${ago(run()!.at)}.`} There is nothing to change.</p></Show>
               </section>
-            )}
-          </Show>
           <For each={groups}>{(g) => (
             <Show when={open(g.kind).length}>
               <section>
@@ -99,10 +97,12 @@ function Suggested(p: { s: Suggestion; label: string }) {
       <Cover src={p.s.meta?.cover || t()?.cover || ''} media={t()?.media ?? 'book'} />
       <div class="sugg-what">
         <div><b class="wrap">{p.s.titles.length > 1 && p.s.kind === 'advise' ? p.s.titles.map((x) => x.title).join(', ') : t()?.title}</b><p class="sub wrap">{[t() && mediaName[t().media], t()?.author, [...new Set(p.s.titles.map((x) => x.library))].join(', ')].filter(Boolean).join(' · ')}</p></div>
+        <Show when={p.s.kind === 'correct' && t()?.path}><p class="sub wrap">{t().path}</p></Show>
         <Show when={p.s.why}><p class="wrap">{p.s.why}</p></Show>
         <Show when={p.s.kind === 'correct'}>
           <dl class="diff"><For each={changes(p.s)}>{(c) => <><dt>{c.label}</dt><dd class="wrap"><Show when={c.from}><del><span class="sr">Was </span>{c.from}</del> </Show><ins><span class="sr">Becomes </span>{c.to || 'Empty'}</ins></dd></>}</For></dl>
-          <p class="sub">{p.s.checked ? `${p.s.checked} knows it by this name.` : 'No lookup confirms this, so check it yourself.'}</p>
+          <p class="sub">{p.s.guess ? 'No lookup knows this series, so check it yourself.' : p.s.checked ? `${p.s.checked} says so.` : 'No lookup confirms this, so check it yourself.'}</p>
+          <Show when={t()?.unseen}><p class="sub">{t().library} hasn’t scanned these files yet. Porterr has it do that first.</p></Show>
         </Show>
         <Show when={p.s.kind === 'remove'}>
           <dl class="diff">
