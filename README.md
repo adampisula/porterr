@@ -8,13 +8,15 @@ Downloads are only ever read, so torrents keep seeding.
 
 ## Start it
 
-Porterr needs to see two folders: the one qBittorrent downloads into, and the one that holds your libraries.
-
 ```bash
-mkdir -p porterr/data && cd porterr     # with compose.yaml and .env.example from this repo
-cp .env.example .env                    # set DOWNLOADS_DIR and MEDIA_DIR
+mkdir -p porterr/data && cd porterr     # with compose.yaml from this repo
+$EDITOR compose.yaml                    # your folders, under "volumes"
 docker compose up -d
 ```
+
+Folders work as in Radarr: mount what Porterr should see, then choose the folders on the Connections page. It
+needs the folder qBittorrent downloads into, and the ones your libraries are in. With the same path on both
+sides, such as `/mnt/media:/mnt/media`, a path means the same everywhere. `.env.example` lists what else can be set.
 
 Open it on port 8097 and create the first account, which is the admin. The first page then walks through
 the three things it needs: a download client, a library and the lookups.
@@ -29,17 +31,19 @@ Everything Porterr talks to is a connection. Add as many of each as you like, ea
 | Libraries | Audiobookshelf, Kavita, Stump, Tandem, plain folder |
 | Lookups | Open Library, Audible, AniList, Comic Vine (needs a free key) |
 | Notifications | ntfy, webhook |
+| Assistant (optional) | Your own model server, Claude |
 
 **qBittorrent.** Use its Web UI address with the port it was set up with: it refuses other ports and host
 names with a 401. "Download folder in qBittorrent" is the path it reports, and "The same folder in Porterr"
-is where that is here, usually under `/downloads`.
+is where that is here. Both are the same if you mounted it under the same path.
 
 **Libraries.** Give each one a folder of its own and create it first. Porterr doesn't create it, because a
 missing folder usually means a share isn't mounted. Then add the same folder as a library in the app. Fill
 in the app's address and key to have it scan right after each delivery. Kavita needs one connection for
 books and one for comics.
 
-**Tandem** takes uploads instead of a folder. It needs an admin's token and accepts up to 200 MB per book.
+**Tandem** takes uploads instead of a folder. It needs an admin's token and accepts up to 200 MB per book. Tick
+Audiobooks to add recordings too, see below.
 
 **Old folders.** Add one as a plain folder and turn off "Send new downloads here". It then shows up in the
 library, and new torrents leave it alone.
@@ -57,6 +61,16 @@ Each library has a layout per type, such as `{author}/[{series}/][{number} - ]{t
 Porterr delivers without asking when two sources agree: the file's tags, the torrent's name, or a lookup.
 Otherwise the item waits under "Needs you" with the likely matches and the exact paths each would lead to.
 A file that is already there with other contents is never overwritten unless you say so.
+
+## Recordings for Tandem
+
+Tandem adds a recording to an e-book it already has, so Porterr asks which one. It suggests the closest match, and
+you can search all the others. Nothing is uploaded before you answer.
+
+The question lists the audio files in the order they will play, and leaves samples and covers out. When something
+looks wrong, such as a missing part or disc, two formats of the same recording, a damaged file, several books in
+one torrent, or a length that doesn't fit the e-book, it says so, and you decide with the tick boxes. Tandem needs
+speech-to-text set up to line up the recording with the text.
 
 ## What you already have
 
@@ -76,6 +90,24 @@ Select titles and choose **Copy or move**. You see the exact paths before anythi
 Audiobookshelf lists moved books as missing until you remove them there. Tandem only hands out files for a user
 name and password, so add those to its connection to copy from it. Moving a book out of Tandem also deletes the
 audio and reading positions it has for it.
+
+## Cleaning up with an assistant
+
+Porterr works without one. If you add an assistant under Connections, admins get **Clean up** on the Library page.
+A language model reads the list of titles, authors and file names and suggests what to change: wrong or missing
+details, copies of the same title, titles in the wrong library, and gaps in a series. You can also ask for something,
+such as "copy all comics to Stump".
+
+- **It only suggests.** Porterr drops what doesn't fit your libraries, checks new titles against the lookups, and
+  waits for your click on each one.
+- **Corrections** go to Audiobookshelf and Tandem through their own settings, and into the EPUB file for the others,
+  since Kavita and Stump show what the file says. For anything else Porterr tells you what to do by hand.
+- **Removed files** wait 30 days in `.porterr-removed` inside the library, and Undo brings them back. Tandem has no
+  such place: a book removed there is gone, and Porterr asks twice.
+- **What is sent:** titles, authors, series, years and file names, never the files. With your own model server
+  (anything with OpenAI's chat format, such as Ollama) that stays at home. Small models miss a lot.
+
+The same corrections work without an assistant: open a title on the Library page and tick "Change it in the apps too".
 
 ## From a phone
 
@@ -99,7 +131,7 @@ curl -H "Authorization: Bearer $PORTERR_TOKEN" -F file=@book.torrent -F media=bo
 | --- | --- | --- |
 | `PORTERR_PUBLIC_URL` | | Address used in notification links |
 | `PORTERR_DATA` | `/data` | Database, including the keys of your apps. Back this up and keep it private |
-| `PORTERR_CA` | | File with more certificates to trust, for apps behind your own CA |
+| `PORTERR_CA` | `/etc/porterr/ca.crt` if it is there | File with more certificates to trust, for apps behind your own CA |
 | `PORTERR_LISTEN` | `0.0.0.0:8080` | |
 | `PORTERR_LOG` | `info` | |
 

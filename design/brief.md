@@ -56,6 +56,7 @@ in the same Kavita.
 | Library | Audiobookshelf, Kavita, Stump, Tandem, plain folder | Media types it takes, folder and layout template or upload, what to do after copying |
 | Lookup | Open Library, Audible, AniList, Comic Vine | Media types, priority, key if needed |
 | Notification | ntfy, webhook | Events it is sent |
+| Assistant | OpenAI-format server, Claude | Address, model, titles per question |
 
 - Every connection has a name, a short label of up to four letters for the queue, an on/off switch, a Test button and its own last error.
 - A type describes its own settings form, so the web page needs no new screen for a new type.
@@ -70,7 +71,7 @@ in the same Kavita.
 | Audiobookshelf | audiobooks | Folder |
 | Kavita | books, comics | Folder; books and comics are separate libraries |
 | Stump | books, comics | Folder |
-| Tandem | books | Upload: `POST /api/v1/books`, admin token, 200 MB at most. It has no watched folder, and refuses comics |
+| Tandem | books, recordings of its e-books | Upload with an admin token, 200 MB per book. It has no watched folder, and refuses comics. A recording belongs to an e-book, so a person picks which |
 
 ## Also settled
 
@@ -83,6 +84,10 @@ in the same Kavita.
 - Notifications go to the existing ntfy server: needs an answer, failed, and optionally delivered.
 - Light and dark, WCAG 2.2 AA, English only.
 - No searching for torrents. That stays with the tracker sites and Prowlarr.
+
+- The assistant is optional and only suggests. Each suggestion is checked by Porterr's own rules, and a person carries it out. Removed files can be brought back for 30 days.
+- Details are written into EPUB files only when someone corrects them, never into new downloads. Audio files are never changed: Audiobookshelf and Tandem keep their own details.
+- Folders are chosen in the page. The compose file only mounts them, as with Radarr.
 
 ## Checks before building
 
