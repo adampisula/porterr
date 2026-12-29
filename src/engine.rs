@@ -205,7 +205,8 @@ async fn identify(app: &Arc<App>, item: &Item) -> Result<()> {
     ensure!(!found.is_empty(), "There are no {} files in this download.", item.media.word());
     let sample = crate::deliver::inside(&root, &found[0].files[0].path)?;
     ensure!(sample.is_file(), "Porterr can’t see {}. Check the download folders in the settings of the download client, and that they are mounted.", sample.display());
-    app.db.lock().execute("UPDATE items SET root = ?2 WHERE id = ?1", params![item.id, root.display().to_string()])?;
+    let all: Vec<media::WorkFile> = files.iter().map(|(path, size)| media::WorkFile { path: path.clone(), size: *size }).collect();
+    app.db.lock().execute("UPDATE items SET root = ?2, files = ?3 WHERE id = ?1", params![item.id, root.display().to_string(), db::text(&all)])?;
 
     let alone = found.len() == 1;
     let mut rows = vec![];
@@ -307,6 +308,11 @@ async fn deliver(app: &Arc<App>, item: &Item, works: &[WorkRow]) -> Result<()> {
         }
     };
     for d in app.db.deliveries(item.id)?.into_iter().filter(|d| d.state != "done") {
+        if app.library(d.library_id).is_ok_and(|l| l.asks(item.media)) && works.iter().any(|(w, ..)| !d.picks.contains_key(&w.id.to_string())) {
+            listen(app, &item, &root, &works).await?;
+            app.db.lock().execute("UPDATE deliveries SET state = 'asking', progress = 0, error = NULL, conflict = 0 WHERE id = ?1", [d.id])?;
+            continue;
+        }
         let replace = app.replace.lock().unwrap().remove(&d.id);
         app.db.lock().execute("UPDATE deliveries SET state = 'copying', progress = 0, error = NULL, conflict = 0 WHERE id = ?1", [d.id])?;
         app.changed();
@@ -328,6 +334,11 @@ async fn deliver(app: &Arc<App>, item: &Item, works: &[WorkRow]) -> Result<()> {
     if let Some(first) = failed.first() {
         app.db.set_state(item.id, "failed", None)?;
         app.notify(Event::Failed, item.id, format!("{title} did not reach {}", failed.iter().map(|d| d.name.as_str()).collect::<Vec<_>>().join(", ")), first.error.clone().unwrap_or_default());
+    } else if let Some(d) = all.iter().find(|d| d.state == "asking") {
+        app.db.set_state(item.id, "review", None)?;
+        if item.from_library.is_none() {
+            app.notify(Event::Ask, item.id, format!("Which e-book does “{title}” belong to?"), format!("{} adds the recording to an e-book. Open it to choose.", d.name));
+        }
     } else {
         let mut note = None;
         if item.moves {
@@ -347,13 +358,32 @@ async fn deliver(app: &Arc<App>, item: &Item, works: &[WorkRow]) -> Result<()> {
     Ok(())
 }
 
+/// Finds out what the parts of each audiobook are, for a person to check.
+async fn listen(app: &Arc<App>, item: &Item, root: &std::path::Path, works: &[(&WorkRow, Work, &Meta)]) -> Result<()> {
+    let every: Vec<Work> = app.db.works(item.id)?.into_iter().map(|w| Work { name: w.meta.map_or(w.name, |m| m.title), files: w.files }).collect();
+    let all = app.db.files(item.id)?;
+    for (row, work, _) in works.iter().filter(|(r, ..)| r.recording.is_none()) {
+        let (root, work, all, mut others) = (root.to_owned(), work.clone(), all.clone(), every.clone());
+        others.retain(|o| o.files.first() != work.files.first());
+        let r = tokio::task::spawn_blocking(move || crate::recording::read(&root, &work, &all, &others.iter().collect::<Vec<_>>())).await?;
+        app.db.lock().execute("UPDATE works SET recording = ?2 WHERE id = ?1", params![row.id, db::text(&r)])?;
+    }
+    Ok(())
+}
+
 /// Returns a note when everything arrived but the app could not be told.
 async fn deliver_to(app: &Arc<App>, item: &Item, root: &std::path::Path, works: &[(&WorkRow, Work, &Meta)], d: &db::DeliveryRow, replace: bool) -> Result<Option<String>> {
     let library = app.library(d.library_id)?;
     let todo: Vec<_> = works.iter().filter(|(row, ..)| !d.paths.contains_key(&row.id.to_string())).collect();
     let mut total = 0;
-    for (_, w, m) in &todo {
-        total += library.size(w, m, item.media)?;
+    let all = app.db.files(item.id)?;
+    let size = |f: &String| all.iter().chain(works.iter().flat_map(|(_, w, _)| &w.files)).find(|x| x.path == *f).map_or(0, |x| x.size);
+    let picked = |row: &WorkRow| d.picks.get(&row.id.to_string());
+    for (row, w, m) in &todo {
+        total += match picked(row) {
+            None => library.size(w, m, item.media)?,
+            Some(p) => p.iter().flat_map(|p| &p.files).map(size).sum(),
+        };
     }
     let (copied, told) = (AtomicU64::new(0), AtomicI64::new(0));
     let (a, id) = (app.clone(), d.id);
@@ -368,7 +398,11 @@ async fn deliver_to(app: &Arc<App>, item: &Item, root: &std::path::Path, works: 
     });
     let mut paths = d.paths.clone();
     for (row, w, m) in todo {
-        let went = library.deliver(Delivery { root, work: w, meta: m, media: item.media, replace, progress: progress.clone() }).await?;
+        let went = match picked(row) {
+            // Left out by a person.
+            Some(None) => vec![],
+            p => library.deliver(Delivery { root, work: w, meta: m, media: item.media, pick: p.and_then(Option::as_ref), replace, progress: progress.clone() }).await?,
+        };
         paths.insert(row.id.to_string(), went);
         app.db.lock().execute("UPDATE deliveries SET paths = ?2 WHERE id = ?1", params![d.id, db::text(&paths)])?;
     }

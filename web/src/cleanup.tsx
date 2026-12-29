@@ -1,0 +1,123 @@
+import { For, Show, createMemo, createResource, createSignal } from 'solid-js';
+import { A } from '@solidjs/router';
+import { type Media, type Meta, act, admin, ago, api, mediaName, plural, state } from './api';
+import { Cover, Note, Skeleton } from './ui';
+
+type Kind = 'correct' | 'remove' | 'move' | 'copy' | 'advise';
+type Titled = { id: number; media: Media; title: string; author: string; series: string; cover: string; year: string; library: string; label: string; files: number; size: number; path: string | null };
+type How = { label: string; library: string; text: string; by_hand?: boolean; final?: boolean };
+type Suggestion = {
+  id: number; kind: Kind; why: string; state: 'open' | 'doing' | 'done' | 'failed'; result: string | null; undo: boolean; titles: Titled[];
+  meta: Meta | null; checked: string | null; to: { label: string; library: string } | null; keep: Titled | null; how: How[]; paths: string[];
+};
+type Run = { done: number; of: number; working: boolean; error: string | null; at: number };
+type View = { assistant: { name: string; type: string; url: string | null; model: string | null } | null; run: Run | null; suggestions: Suggestion[] };
+
+const groups: { kind: Kind; title: string; one: string; again: string; all?: string }[] = [
+  { kind: 'correct', title: 'Wrong or missing details', one: 'Correct it', again: 'Correct it', all: 'Correct all' },
+  { kind: 'remove', title: 'There twice', one: 'Remove', again: 'Remove' },
+  { kind: 'move', title: 'In the wrong place', one: 'Move it', again: 'Move it' },
+  { kind: 'copy', title: 'Missing in a library', one: 'Copy it', again: 'Copy it', all: 'Copy all' },
+  { kind: 'advise', title: 'Worth knowing', one: '', again: '' },
+];
+const host = (url: string | null) => { try { return new URL(url!).host; } catch { return 'your model server'; } };
+
+/** What the assistant suggests. Every change waits for a click. */
+export function CleanupPage() {
+  const [view] = createResource(() => state() && admin() && `${state()!.assist} ${state()!.shelf.version}`, () => api<View>('GET', '/api/assist'));
+  const [wish, setWish] = createSignal('');
+  const [busy, setBusy] = createSignal(false);
+  const run = () => view.latest?.run;
+  const open = (k: Kind) => view.latest?.suggestions.filter((s) => s.kind === k && s.state !== 'done') ?? [];
+  const done = createMemo(() => view.latest?.suggestions.filter((s) => s.state === 'done') ?? []);
+  const any = () => groups.some((g) => open(g.kind).length);
+  const start = async () => { setBusy(true); await act(() => api('POST', '/api/assist', { wish: wish() })); setBusy(false); };
+  const ready = (k: Kind) => open(k).filter((s) => s.state === 'open');
+  const all = (k: Kind) => act(async () => { for (const s of ready(k)) await api('POST', `/api/assist/${s.id}`, {}); });
+  return (
+    <Show when={state()} fallback={<Skeleton />}>
+      <p><A class="more" href="/library">Back to the library</A></p>
+      <h1>Clean up</h1>
+      <Show when={admin()} fallback={<p class="muted">Only an admin can change what the libraries hold.</p>}>
+        <Show when={view.latest} fallback={<Show when={view.error} fallback={<Skeleton />}><Note bad>{(view.error as Error).message}</Note></Show>}>
+          <Show when={view.latest!.assistant} fallback={
+            <section class="empty"><h2>No assistant yet</h2><p class="muted">A language model can look through your libraries for wrong names, duplicates and gaps. Use one on your own network, or Claude.</p><A class="btn btn-main" href="/connections?add=assistant">Add assistant</A></section>}>
+            {(who) => (
+              <section>
+                <p class="muted lead">{who().name} looks at titles, authors and file names, and suggests what to change. They are sent to {who().type === 'claude' ? 'Anthropic' : host(who().url)}, the files themselves are not. Nothing changes until you say so.</p>
+                <form class="wish" onSubmit={(e) => { e.preventDefault(); if (!run()?.working && !busy()) void start(); }}>
+                  <label class="field"><span>What should it look for?<i> optional</i></span><input class="input" maxlength="1000" disabled={!!run()?.working} value={wish()} placeholder="Leave empty for everything, or: copy all comics to Stump" onInput={(e) => setWish(e.currentTarget.value)} /></label>
+                  <Show when={run()?.working} fallback={<button class="btn btn-main" disabled={busy()}>{run() || any() ? 'Look again' : 'Look through everything'}</button>}><button type="button" class="btn" onClick={() => act(() => api('DELETE', '/api/assist'))}>Stop</button></Show>
+                </form>
+                <Show when={run()?.working}><div role="status" class="gap"><p class="muted">Looked at {run()!.done} of {plural(run()!.of, 'title')}. You can leave this page.</p><div class="bar"><div style={{ width: `${(run()!.done / Math.max(1, run()!.of)) * 100}%` }} /></div></div></Show>
+                <Show when={run()?.error}><div class="gap"><Note bad>{run()!.error}</Note></div></Show>
+                <Show when={run() && !run()!.working && !run()!.error && !any()}><p class="gap">{run()!.done < run()!.of ? `Stopped after ${plural(run()!.done, 'title')}.` : `Looked through ${plural(run()!.of, 'title')} ${ago(run()!.at)}.`} There is nothing to change.</p></Show>
+              </section>
+            )}
+          </Show>
+          <For each={groups}>{(g) => (
+            <Show when={open(g.kind).length}>
+              <section>
+                <div class="line"><h2>{g.title}</h2><Show when={g.all && ready(g.kind).length > 1}><button class="link end" onClick={() => all(g.kind)}>{g.all} {ready(g.kind).length}</button></Show></div>
+                <ul class="panel list"><For each={open(g.kind)}>{(s) => <Suggested s={s} label={s.state === 'failed' ? 'Try again' : g.one} />}</For></ul>
+              </section>
+            </Show>
+          )}</For>
+          <Show when={done().length}>
+            <section>
+              <div class="line"><h2>Done</h2></div>
+              <ul class="panel list"><For each={done()}>{(s) => (
+                <li class="line"><div><b class="wrap">{s.meta?.title ?? s.titles[0]?.title ?? s.keep?.title ?? 'Removed'}</b><p class="sub wrap">{s.result}</p></div><Show when={s.undo}><button class="btn end" onClick={() => act(() => api('POST', `/api/assist/${s.id}/undo`, {}))}>Undo<span class="sr"> {s.meta?.title ?? s.keep?.title}</span></button></Show></li>
+              )}</For></ul>
+            </section>
+          </Show>
+        </Show>
+      </Show>
+    </Show>
+  );
+}
+
+const labels: [keyof Meta, string][] = [['title', 'Title'], ['authors', 'Author'], ['series', 'Series'], ['number', 'Number'], ['year', 'Year']];
+/** Only the details that would change, old and new. */
+function changes(s: Suggestion) {
+  const t = s.titles[0];
+  if (!s.meta || !t) return [];
+  const old: Record<string, string> = { title: t.title, authors: t.author, series: t.series, year: t.year };
+  const now: Record<string, string> = { title: s.meta.title, authors: s.meta.authors.join(', '), series: `${s.meta.series} ${s.meta.number}`.trim(), year: s.meta.year };
+  return labels.filter(([k]) => k !== 'number' && old[k] !== now[k]).map(([k, label]) => ({ label, from: old[k], to: now[k] }));
+}
+
+function Suggested(p: { s: Suggestion; label: string }) {
+  const t = () => p.s.titles[0];
+  const [sure, setSure] = createSignal(false);
+  const how = () => p.s.how.filter((h, n) => p.s.how.findIndex((x) => x.library === h.library && x.text === h.text) === n);
+  const final = () => p.s.kind === 'remove' && p.s.how.some((h) => h.final);
+  const start = () => { if (final() && !sure()) return void setSure(true); setSure(false); void act(() => api('POST', `/api/assist/${p.s.id}`, {})); };
+  const where = (x: Titled) => `${x.library}, ${plural(x.files, 'file')}`;
+  return (
+    <li class="sugg">
+      <Cover src={p.s.meta?.cover || t()?.cover || ''} media={t()?.media ?? 'book'} />
+      <div class="sugg-what">
+        <div><b class="wrap">{p.s.titles.length > 1 && p.s.kind === 'advise' ? p.s.titles.map((x) => x.title).join(', ') : t()?.title}</b><p class="sub wrap">{[t() && mediaName[t().media], t()?.author, [...new Set(p.s.titles.map((x) => x.library))].join(', ')].filter(Boolean).join(' · ')}</p></div>
+        <Show when={p.s.why}><p class="wrap">{p.s.why}</p></Show>
+        <Show when={p.s.kind === 'correct'}>
+          <dl class="diff"><For each={changes(p.s)}>{(c) => <><dt>{c.label}</dt><dd class="wrap"><Show when={c.from}><del><span class="sr">Was </span>{c.from}</del> </Show><ins><span class="sr">Becomes </span>{c.to || 'Empty'}</ins></dd></>}</For></dl>
+          <p class="sub">{p.s.checked ? `${p.s.checked} knows it by this name.` : 'No lookup confirms this, so check it yourself.'}</p>
+        </Show>
+        <Show when={p.s.kind === 'remove'}>
+          <dl class="diff">
+            <For each={p.s.titles}>{(x) => <><dt>Goes</dt><dd class="wrap">{x.path ?? x.title}<span class="sub"> {where(x)}</span></dd></>}</For>
+            <Show when={p.s.keep}>{(k) => <><dt>Stays</dt><dd class="wrap">{k().path ?? k().title}<span class="sub"> {where(k())}</span></dd></>}</Show>
+          </dl>
+        </Show>
+        <Show when={p.s.to}><p class="sub wrap">To {p.s.to!.library}{p.s.paths[0] ? `: ${p.s.paths[0]}` : ''}{p.s.paths.length > 1 ? ` and ${p.s.paths.length - 1} more` : ''}</p></Show>
+        <For each={how()}>{(h) => <p class="sub wrap"><Show when={h.by_hand} fallback={<>{how().length > 1 && !h.text.includes(h.library) ? `${h.library}: ` : ''}{h.text}.</>}><b>For you to do:</b> {h.text}</Show></p>}</For>
+        <Show when={p.s.state === 'failed' && p.s.result}><p class="bad wrap" role="alert">{p.s.result}</p></Show>
+        <div class="row">
+          <Show when={p.label}><button class="btn" disabled={p.s.state === 'doing'} classList={{ bad: sure() }} onClick={start}>{p.s.state === 'doing' ? 'Working on it' : sure() ? 'Really delete for good?' : p.label}<span class="sr">: {t()?.title}</span></button></Show>
+          <Show when={p.s.state !== 'doing'}><button class="btn" classList={{ 'btn-quiet': !!p.label }} onClick={() => act(() => api('DELETE', `/api/assist/${p.s.id}`))}>{p.s.kind === 'advise' ? 'Got it' : 'Dismiss'}<span class="sr">: {t()?.title}</span></button></Show>
+        </div>
+      </div>
+    </li>
+  );
+}

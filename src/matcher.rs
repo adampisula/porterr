@@ -150,8 +150,38 @@ pub fn rank(found: Vec<(String, Meta)>, tags: Option<&Meta>, names: &[Meta], med
     kept
 }
 
+/// Which of these a recording most likely belongs to, best first, with how well each fits.
+pub fn closest(said: &Meta, all: &[Meta]) -> Vec<(usize, f64, &'static str)> {
+    let mut out: Vec<_> = all.iter().enumerate().map(|(i, m)| {
+        let (score, title) = fit(m, said, Media::Book);
+        (i, score, why(score, title, Media::Book))
+    }).collect();
+    out.sort_by(|a, b| b.1.total_cmp(&a.1));
+    out
+}
+
+/// Whether a lookup that found `found` agrees that there is such a book.
+pub fn confirms(found: &[(String, Meta)], said: &Meta, media: Media) -> Option<(String, Meta)> {
+    found.iter().map(|(s, m)| {
+        let mut m = m.clone();
+        tidy_title(&mut m, media);
+        (fit(&m, said, media).0, s, m)
+    }).filter(|f| f.0 >= SURE).max_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, s, m)| (s.clone(), m))
+}
+
 fn same(a: &Meta, b: &Meta) -> bool {
     titles(&a.title, &b.title) > 0.95 && (a.authors.is_empty() || b.authors.is_empty() || authors(&a.authors, &b.authors) > 0.85)
+}
+
+/// Whether two entries of a library may be one work, spelled in different ways. “Dune” and “Dune Messiah” are not.
+pub fn twins(a: &Meta, b: &Meta) -> bool {
+    let numbers = a.number.is_empty() || b.number.is_empty() || a.number == b.number || plain(&a.series) != plain(&b.series);
+    // A typo in a word is fine, another word is another title: “The Clock and the Lamp”, “The Clock and the Bell”.
+    let (p, q) = (plain(&a.title), plain(&b.title));
+    let (p, q): (Vec<_>, Vec<_>) = (p.split(' ').collect(), q.split(' ').collect());
+    let typos = p.len() == q.len() && p.iter().zip(&q).all(|(x, y)| strsim::normalized_levenshtein(x, y) >= 0.7);
+    let score = titles(&a.title, &b.title);
+    numbers && (score >= 0.93 || score >= 0.8 && typos) && (a.authors.is_empty() || b.authors.is_empty() || authors(&a.authors, &b.authors) >= 0.7)
 }
 
 /// The answer, when there is no doubt about it.
@@ -230,6 +260,12 @@ mod tests {
         assert_eq!(rivals(&[m("Berserker", "Fred Saberhagen")]), None);
         // Books need the author too, so a title alone never gets this far.
         assert!(namesakes(&ask("dune", None, &[m("Dune", "Frank Herbert"), m("Dune", "Brian Herbert")], Media::Book).0).is_none());
+    }
+    #[test]
+    fn tells_copies_from_sequels() {
+        let m = |t: &str, a: &str| Meta { title: t.into(), authors: vec![a.into()], ..Meta::default() };
+        assert!(twins(&m("Emma", "Jane Austen"), &m("Emma", "J. Austen")) && twins(&m("Murder on the Orient Expres", "Agatha Christie"), &m("Murder on the Orient Express", "Christie, Agatha")));
+        assert!(!twins(&m("dune messiah [retail] v2", "Frank Herbert"), &m("Dune", "Frank Herbert")) && !twins(&m("The Clock and the Lamp", "Ada Marsh"), &m("The Clock and the Bell", "Ada Marsh")) && !twins(&m("Dune 1", "Frank Herbert"), &m("Dune 2", "Frank Herbert")) && !twins(&m("Emma", "Jane Austen"), &m("Emma", "Alexander McCall Smith")));
     }
     #[test]
     fn forgives_initials() {

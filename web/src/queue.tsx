@@ -1,13 +1,14 @@
 import { For, Show, createEffect, createMemo, createResource, createSignal, on } from 'solid-js';
 import { A } from '@solidjs/router';
 import Check from 'lucide-solid/icons/check';
-import { type Candidate, type Item, type Media, type Meta, type Work, act, admin, api, emptyMeta, medias, mediaPlural, state } from './api';
+import { type Candidate, type Item, type Media, type Meta, type Work, act, admin, api, asking, emptyMeta, medias, mediaPlural, needsAnswer, state } from './api';
 import { openAdd } from './add';
+import { HomeQuestion } from './home';
 import { Cover, MediaIcon, Skeleton, Tag } from './ui';
 
 export function QueuePage() {
   const items = () => state()?.items ?? [];
-  const asks = createMemo(() => items().filter((i) => i.state === 'review' && !i.running).reverse());
+  const asks = createMemo(() => items().filter(needsAnswer).reverse());
   const trouble = createMemo(() => items().filter((i) => i.state === 'failed' || i.state === 'gone'));
   const moving = createMemo(() => items().filter((i) => ['downloading', 'checking', 'delivering'].includes(i.state) || (i.state === 'review' && i.running)));
   const done = createMemo(() => items().filter((i) => i.state === 'done'));
@@ -62,10 +63,16 @@ function Start() {
   );
 }
 
-/** One question at a time, for the first work of an item that has no answer yet. */
+/** One question at a time: first what something is, then where it belongs. */
 export function Ask(p: { item: Item }) {
-  const asking = () => p.item.works.filter((w) => w.state === 'asking');
-  return <Show when={asking()[0]?.id} keyed>{(id) => <Question item={p.item} work={p.item.works.find((w) => w.id === id)!} left={asking().length} />}</Show>;
+  const works = () => p.item.works.filter((w) => w.state === 'asking');
+  // Which e-book it belongs to only makes sense once it is clear what it is.
+  const home = () => { const a = asking(p.item)[0]; return a && `${a.delivery.id} ${a.work.id}`; };
+  return (
+    <Show when={works()[0]?.id} keyed fallback={<Show when={home()} keyed>{(_) => { const a = asking(p.item)[0]; return <HomeQuestion item={p.item} delivery={a.delivery} work={a.work} left={asking(p.item).length} />; }}</Show>}>
+      {(id) => <Question item={p.item} work={p.item.works.find((w) => w.id === id)!} left={works().length} />}
+    </Show>
+  );
 }
 
 /** How many candidates are worth showing before the rest is asked for. */

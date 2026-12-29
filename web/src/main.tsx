@@ -14,7 +14,8 @@ import Plug from 'lucide-solid/icons/plug';
 import Plus from 'lucide-solid/icons/plus';
 import Sliders from 'lucide-solid/icons/sliders-horizontal';
 import { AddTorrents, openAdd } from './add';
-import { admin, api, loadMe, me, offline, state, toasts } from './api';
+import { admin, api, loadMe, me, needsAnswer, offline, state, toasts } from './api';
+import { CleanupPage } from './cleanup';
 import { ConnectionsPage } from './connections';
 import { HistoryPage } from './history';
 import { ItemPage } from './item';
@@ -42,7 +43,7 @@ function Shell(p: ParentProps) {
 
 function Inside(p: ParentProps) {
   const at = useLocation();
-  const need = () => state()?.items.filter((i) => (i.state === 'review' && !i.running) || i.state === 'failed' || i.state === 'gone').length ?? 0;
+  const need = () => state()?.items.filter((i) => needsAnswer(i) || i.state === 'failed' || i.state === 'gone').length ?? 0;
   createEffect(() => { document.title = need() ? `(${need()}) Porterr` : 'Porterr'; });
   const Links = () => (
     <For each={tabs.filter((t) => !t.admin || admin())}>{(t) => (
@@ -94,6 +95,7 @@ render(() => (
     <Route path="/" component={QueuePage} />
     <Route path="/items/:id" component={ItemPage} />
     <Route path="/library" component={LibraryPage} />
+    <Route path="/library/cleanup" component={CleanupPage} />
     <Route path="/history" component={HistoryPage} />
     <Route path="/connections" component={ConnectionsPage} />
     <Route path="/settings" component={SettingsPage} />

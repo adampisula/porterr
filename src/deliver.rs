@@ -54,7 +54,7 @@ pub fn plan(work: &Work, meta: &Meta, media: Media, template: &str, formats: &[S
             path = join(parent(&path), &original(name));
         }
         if audio && let Some(disc) = media::disc(&f.path) {
-            path = join(&join(parent(&path), &layout::clean(disc)), media::file_name(&path));
+            path = join(&join(parent(&path), &disc.split('/').map(layout::clean).collect::<Vec<_>>().join("/")), media::file_name(&path));
         }
         out.push((f.path.clone(), path));
     }

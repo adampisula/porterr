@@ -1,6 +1,6 @@
 import { For, Show, createEffect, createResource, createSignal, on } from 'solid-js';
 import { useNavigate, useParams } from '@solidjs/router';
-import { type Item, type Meta, type Work, act, ago, api, beat, bytes, mediaName, percent, plural, state, status, toast } from './api';
+import { type Item, type Meta, type Work, act, ago, api, beat, bytes, mediaName, needsAnswer, percent, plural, state, status, toast } from './api';
 import { Ask, Chooser, Where } from './queue';
 import { Cover, Dialog, Note, Skeleton } from './ui';
 
@@ -38,7 +38,7 @@ export function ItemPage() {
             </div>
           </div>
           <Show when={i().state === 'done' && i().error}><Note>{i().error}</Note></Show>
-          <Show when={i().state === 'review' && !i().running}><Ask item={i()} /></Show>
+          <Show when={needsAnswer(i())}><Ask item={i()} /></Show>
           <Show when={(i().state === 'failed' || i().state === 'gone') && !i().running}>
             <p class="row"><button class="btn btn-need" onClick={() => retry(i())}>Try again</button></p>
           </Show>
@@ -48,7 +48,7 @@ export function ItemPage() {
             <ul class="panel list">
               <For each={i().deliveries}>{(d) => (
                 <li>
-                  <div class="line"><b>{d.name}</b><span classList={{ end: true, sub: true, bad: d.state === 'failed', good: d.state === 'done' }}>{d.state === 'done' ? `There, ${ago(d.done_at)}` : d.state === 'copying' ? `Copying, ${percent(d.progress)}` : d.state === 'failed' ? 'Failed' : 'Waiting'}</span></div>
+                  <div class="line"><b>{d.name}</b><span classList={{ end: true, sub: true, bad: d.state === 'failed', good: d.state === 'done' }}>{d.state === 'done' ? `There, ${ago(d.done_at)}` : d.state === 'copying' ? `Copying, ${percent(d.progress)}` : d.state === 'failed' ? 'Failed' : d.state === 'asking' ? 'Needs an answer' : 'Waiting'}</span></div>
                   <Show when={d.error}><p class={d.state === 'failed' ? 'bad wrap' : 'muted wrap'}>{d.error}</p></Show>
                   <Show when={d.conflict && !i().running}><button class="btn" onClick={() => retry(i(), d.id)}>Replace that file</button></Show>
                   <Paths paths={Object.values(d.paths).flat()} />

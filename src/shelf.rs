@@ -82,6 +82,7 @@ pub async fn run(app: Arc<App>) {
         }
         if tokio::time::timeout(Duration::from_secs(6 * 3600), app.shelf.wake.notified()).await.is_err() {
             app.read_all();
+            crate::assist::tidy_up(&app).await;
         }
     }
 }
@@ -181,13 +182,13 @@ pub fn group(media: Media, m: &Meta) -> String {
 
 #[derive(Debug, Deserialize)]
 pub struct Order {
-    ids: Vec<i64>,
-    to: Vec<i64>,
+    pub ids: Vec<i64>,
+    pub to: Vec<i64>,
     #[serde(default)]
     pub moves: bool,
     /// Use the names as they are shown, instead of asking about unclear ones.
     #[serde(default)]
-    trust: bool,
+    pub trust: bool,
 }
 
 struct Plan {
@@ -244,6 +245,9 @@ fn plan(app: &App, o: &Order, row: ShelfRow, libraries: &[Conn], held: &HashSet<
     let (mut taken, mut moved) = (HashSet::new(), false);
     for c in fits {
         let library = app.library(c.id)?;
+        if o.moves && !library.keeps(p.row.media) {
+            p.not = p.not.take().or(Some(format!("{} doesn’t keep an audiobook as it is, so the original must not be deleted. Copy it instead.", c.name)));
+        }
         match library.takes(&work, p.meta.as_ref().unwrap_or(&p.row.meta), p.row.media) {
             Ok(files) => {
                 let from = (c.id == p.row.library_id).then(|| library.folder().map(PathBuf::from)).flatten();

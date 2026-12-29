@@ -1,6 +1,6 @@
 [package]
 name = "porterr"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Takes torrents of audiobooks, books and comics to every library app that wants them"
 
@@ -9,6 +9,7 @@ strip = true
 lto = "thin"
 
 [dependencies]
+anthropic = "0.5.0"
 anyhow = "1.0.105"
 argon2 = "0.6.0"
 async-trait = "0.1.95"

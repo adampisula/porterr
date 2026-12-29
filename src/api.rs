@@ -30,6 +30,7 @@ pub struct App {
     /// Porterr's own folder.
     pub data: std::path::PathBuf,
     pub shelf: crate::shelf::Shelf,
+    pub assist: crate::assist::Assist,
     pub open: Mutex<HashMap<i64, Open>>,
     /// Items being worked on.
     pub running: Mutex<HashSet<i64>>,
@@ -45,7 +46,7 @@ pub struct App {
 
 impl App {
     pub fn new(db: db::Db, http: reqwest::Client, public_url: Option<String>, data: std::path::PathBuf) -> Arc<App> {
-        Arc::new(App { db, http, public_url, data, shelf: Default::default(), open: Mutex::default(), running: Mutex::default(), replace: Mutex::default(), slots: Semaphore::new(2), wake: Notify::new(), login_failures: Mutex::default(), shares: Mutex::default(), events: broadcast::channel(32).0 })
+        Arc::new(App { db, http, public_url, data, shelf: Default::default(), assist: Default::default(), open: Mutex::default(), running: Mutex::default(), replace: Mutex::default(), slots: Semaphore::new(2), wake: Notify::new(), login_failures: Mutex::default(), shares: Mutex::default(), events: broadcast::channel(32).0 })
     }
     /// Tells open browsers to fetch again.
     pub fn changed(&self) {
@@ -118,6 +119,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/items/{id}/preset", put(preset))
         .route("/api/items/{id}/deliveries", post(deliver_also))
         .route("/api/works/{id}", put(decide))
+        .route("/api/deliveries/{id}/homes/{work}", get(homes).put(choose))
+        .route("/api/folders", get(folders))
         .route("/api/works/{id}/preview", post(preview))
         .route("/api/shelf", get(shelf))
         .route("/api/shelf/{id}", get(shelved))
@@ -125,6 +128,9 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/shelf/meta", put(name_shelved))
         .route("/api/shelf/plan", post(plan_shelf))
         .route("/api/shelf/send", post(send_shelf))
+        .route("/api/assist", get(assist).post(assist_start).delete(assist_stop))
+        .route("/api/assist/{id}", post(assist_do).delete(assist_dismiss))
+        .route("/api/assist/{id}/undo", post(assist_undo))
         .route("/api/search", post(search))
         .route("/api/types", get(types))
         .route("/api/connections", get(connections).post(create))
@@ -186,7 +192,7 @@ async fn state(State(app): State<Arc<App>>, _: User) -> Api<Json<Value>> {
     items.extend(app.db.items("state = 'done' ORDER BY done_at DESC LIMIT 6", &[])?);
     let items = items.iter().map(|i| show(&app, i)).collect::<Result<Vec<_>>>()?;
     let conns: Vec<_> = app.db.conns()?.iter().map(|c| json!({ "id": c.id, "kind": c.kind, "type": c.type_id, "name": c.name, "label": c.label, "media": c.media, "enabled": c.enabled, "receives": c.receives, "error": c.error })).collect();
-    Ok(Json(json!({ "items": items, "connections": conns, "shelf": app.shelf_state()? })))
+    Ok(Json(json!({ "items": items, "connections": conns, "shelf": app.shelf_state()?, "assist": app.assist.beat() })))
 }
 
 #[derive(Deserialize)]
@@ -320,9 +326,10 @@ async fn decide(State(app): State<Arc<App>>, _: User, Path(id): Path<i64>, Json(
     // can know whether an app or a person has changed them.
     let mut left = vec![];
     for mut d in app.db.deliveries(item.id)? {
+        d.picks.remove(&w.id.to_string());
         if let Some(old) = d.paths.remove(&w.id.to_string()) {
             left.extend(old);
-            app.db.lock().execute("UPDATE deliveries SET paths = ?2, state = 'waiting', progress = 0, done_at = NULL WHERE id = ?1", params![d.id, db::text(&d.paths)])?;
+            app.db.lock().execute("UPDATE deliveries SET paths = ?2, picks = ?3, state = 'waiting', progress = 0, done_at = NULL WHERE id = ?1", params![d.id, db::text(&d.paths), db::text(&d.picks)])?;
         }
     }
     if app.db.works(item.id)?.iter().all(|w| w.state != "asking") {
@@ -330,6 +337,82 @@ async fn decide(State(app): State<Arc<App>>, _: User, Path(id): Path<i64>, Json(
     }
     app.changed();
     Ok(Json(json!({ "left": left })))
+}
+
+fn asking(app: &App, id: i64, work: i64) -> Api<(Item, db::WorkRow, db::DeliveryRow)> {
+    let (item, w) = work_of(app, work)?;
+    let d = app.db.deliveries(item.id)?.into_iter().find(|d| d.id == id && d.state == "asking").ok_or_else(missing)?;
+    Ok((item, w, d))
+}
+
+/// What a recording may belong to, the likeliest first, and the parts it is made of.
+async fn homes(State(app): State<Arc<App>>, _: User, Path((id, work)): Path<(i64, i64)>) -> Api<Json<Value>> {
+    let (_, w, d) = asking(&app, id, work)?;
+    let meta = w.meta.unwrap_or_default();
+    let all = app.library(d.library_id).map_err(say)?.homes().await.map_err(|e| Error::new(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
+    let metas: Vec<Meta> = all.iter().map(|h| h.meta.clone()).collect();
+    let ranked = crate::matcher::closest(&meta, &metas);
+    let homes: Vec<_> = ranked.iter().map(|(i, score, why)| json!({ "id": all[*i].id, "title": all[*i].meta.title, "author": all[*i].meta.authors.join(", "), "language": all[*i].meta.language, "seconds": all[*i].seconds, "taken": all[*i].taken, "score": score, "why": why })).collect();
+    Ok(Json(json!({ "homes": homes, "recording": w.recording })))
+}
+
+#[derive(Deserialize)]
+struct Choice {
+    /// Nothing means: this library doesn't get it.
+    home: Option<String>,
+    #[serde(default)]
+    files: Vec<String>,
+}
+async fn choose(State(app): State<Arc<App>>, user: User, Path((id, work)): Path<(i64, i64)>, Json(b): Json<Choice>) -> Api<Json<Value>> {
+    let (item, w, mut d) = asking(&app, id, work)?;
+    if app.is_running(item.id) {
+        return Err(busy());
+    }
+    let pick = match b.home {
+        None => None,
+        Some(home) => {
+            let homes = app.library(d.library_id).map_err(say)?.homes().await.map_err(|e| Error::new(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
+            let h = homes.into_iter().find(|h| h.id == home).ok_or_else(|| Error::bad(format!("{} no longer has this e-book.", d.name)))?;
+            // In playing order, and only files that belong to this download.
+            let files: Vec<String> = w.recording.iter().flat_map(|r| &r.parts).map(|p| p.path.clone()).filter(|p| b.files.contains(p)).collect();
+            if files.is_empty() || files.len() != b.files.iter().collect::<HashSet<_>>().len() {
+                return Err(Error::bad("Choose at least one file, and only files of this download."));
+            }
+            tracing::info!("item {}: {} adds “{}” to “{}”, {} files", item.id, user.who(), w.name, h.meta.title, files.len());
+            Some(db::Pick { home, title: h.meta.title, files })
+        }
+    };
+    d.picks.insert(work.to_string(), pick);
+    app.db.lock().execute("UPDATE deliveries SET picks = ?2 WHERE id = ?1", params![id, db::text(&d.picks)])?;
+    // Everything is sent in one go, once every question has an answer.
+    let open = |d: &db::DeliveryRow| app.db.works(item.id).is_ok_and(|all| all.iter().any(|w| w.state == "set" && !d.picks.contains_key(&w.id.to_string())));
+    if !app.db.deliveries(item.id)?.iter().any(|d| d.state == "asking" && open(d)) {
+        app.start(item.id);
+    }
+    app.changed();
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct At {
+    #[serde(default)]
+    path: String,
+}
+/// The folders that Porterr can see, for choosing one.
+async fn folders(_: Admin, Query(q): Query<At>) -> Api<Json<Value>> {
+    let asked = std::path::PathBuf::from(if q.path.trim().is_empty() { "/" } else { q.path.trim() });
+    if !asked.is_absolute() {
+        return Err(Error::bad("A folder starts with a slash, such as /media/books."));
+    }
+    let found = tokio::task::spawn_blocking(move || {
+        // From the nearest folder that exists, so that a half typed one helps too.
+        let at = asked.ancestors().find(|p| p.is_dir()).unwrap_or(std::path::Path::new("/")).to_owned();
+        let list = std::fs::read_dir(&at).with_context(|| format!("Porterr may not look into {}", at.display()))?;
+        let mut names: Vec<String> = list.flatten().filter(|e| e.path().is_dir()).filter_map(|e| e.file_name().into_string().ok()).filter(|n| !n.starts_with('.') && (at != std::path::Path::new("/") || !matches!(n.as_str(), "bin" | "boot" | "dev" | "etc" | "lib" | "lib32" | "lib64" | "proc" | "root" | "run" | "sbin" | "sys" | "tmp" | "usr" | "var"))).collect();
+        names.sort_by_key(|n| n.to_lowercase());
+        anyhow::Ok(json!({ "path": at, "found": at == asked, "parent": at.parent(), "folders": names }))
+    });
+    Ok(Json(found.await.map_err(anyhow::Error::from)?.map_err(say)?))
 }
 
 #[derive(Deserialize)]
@@ -393,10 +476,24 @@ async fn read_shelf(State(app): State<Arc<App>>, _: User) -> Api<Json<Value>> {
 struct Naming {
     ids: Vec<i64>,
     meta: Meta,
+    /// Also change what the apps show.
+    #[serde(default)]
+    apps: bool,
 }
 /// Says what something in a library is. Its files stay where they are.
-async fn name_shelved(State(app): State<Arc<App>>, _: User, Json(b): Json<Naming>) -> Api<Json<Value>> {
-    let meta = db::text(&tidy(b.meta)?);
+async fn name_shelved(State(app): State<Arc<App>>, user: User, Json(b): Json<Naming>) -> Api<Json<Value>> {
+    let new = tidy(b.meta)?;
+    if b.apps {
+        if !user.admin || user.token.is_some() {
+            return Err(Error::new(StatusCode::FORBIDDEN, "Only an admin can change things in the apps."));
+        }
+        let id = crate::assist::by_hand(&app, &b.ids, new).map_err(say)?;
+        let r = crate::assist::correct(&app, id).await;
+        app.db.lock().execute("UPDATE suggestions SET state = ?2 WHERE id = ?1", params![id, if r.is_ok() { "done" } else { "failed" }])?;
+        let said = r.map_err(say)?;
+        return Ok(Json(json!({ "ok": true, "said": said })));
+    }
+    let meta = db::text(&new);
     for id in b.ids {
         app.db.lock().execute("UPDATE shelf SET meta = ?2, state = 'set' WHERE id = ?1", params![id, meta])?;
     }
@@ -413,6 +510,38 @@ async fn send_shelf(State(app): State<Arc<App>>, user: User, Json(o): Json<crate
         return Err(Error::new(StatusCode::FORBIDDEN, "Moving deletes the originals, so only an admin can do it. You can copy instead."));
     }
     Ok(Json(crate::shelf::send(&app, &o, &user.who())?))
+}
+
+// ---- the assistant ----
+
+async fn assist(State(app): State<Arc<App>>, _: Admin) -> Api<Json<Value>> {
+    Ok(Json(crate::assist::view(&app)?))
+}
+#[derive(Deserialize)]
+struct Wish {
+    #[serde(default)]
+    wish: String,
+}
+async fn assist_start(State(app): State<Arc<App>>, _: Admin, Json(b): Json<Wish>) -> Api<Json<Value>> {
+    crate::assist::start(&app, b.wish.trim().chars().take(1000).collect()).map_err(say)?;
+    Ok(Json(json!({ "ok": true })))
+}
+async fn assist_stop(State(app): State<Arc<App>>, _: Admin) -> Api<Json<Value>> {
+    app.assist.stop();
+    Ok(Json(json!({ "ok": true })))
+}
+async fn assist_do(State(app): State<Arc<App>>, Admin(me): Admin, Path(id): Path<i64>) -> Api<Json<Value>> {
+    crate::assist::carry_out(&app, id, me.who()).map_err(say)?;
+    Ok(Json(json!({ "ok": true })))
+}
+async fn assist_dismiss(State(app): State<Arc<App>>, _: Admin, Path(id): Path<i64>) -> Api<Json<Value>> {
+    app.db.lock().execute("UPDATE suggestions SET state = 'dismissed' WHERE id = ?1 AND state IN ('open', 'failed')", [id])?;
+    app.changed();
+    Ok(Json(json!({ "ok": true })))
+}
+async fn assist_undo(State(app): State<Arc<App>>, _: Admin, Path(id): Path<i64>) -> Api<Json<Value>> {
+    crate::assist::undo(&app, id).await.map_err(say)?;
+    Ok(Json(json!({ "ok": true })))
 }
 
 // ---- adding ----
@@ -700,7 +829,7 @@ async fn disconnect(State(app): State<Arc<App>>, _: Admin, Path(id): Path<i64>) 
         // What it already has stays in the history. What it was still to get is dropped, and items
         // that only waited for it are finished.
         t.execute("DELETE FROM deliveries WHERE library_id = ?1 AND state != 'done'", [id])?;
-        t.execute("UPDATE items SET state = 'done', done_at = ?1 WHERE state = 'failed' AND EXISTS (SELECT 1 FROM deliveries WHERE item_id = items.id) AND NOT EXISTS (SELECT 1 FROM deliveries WHERE item_id = items.id AND state != 'done')", [crate::now()])?;
+        t.execute("UPDATE items SET state = 'done', done_at = ?1 WHERE (state = 'failed' AND EXISTS (SELECT 1 FROM deliveries WHERE item_id = items.id) OR state = 'review' AND NOT EXISTS (SELECT 1 FROM works WHERE item_id = items.id AND state = 'asking')) AND NOT EXISTS (SELECT 1 FROM deliveries WHERE item_id = items.id AND state != 'done')", [crate::now()])?;
         t.commit()?;
     }
     app.open.lock().unwrap().remove(&id);

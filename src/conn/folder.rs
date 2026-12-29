@@ -3,14 +3,15 @@
 
 use super::{Delivery, Field, Held, Input, Kind, Library, Open, Settings, Type, field, send};
 use crate::deliver;
-use crate::media::{ALL, Media, Meta, Work, shelve};
+use crate::media::{self, ALL, Media, Meta, Work, shelve};
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-const FOLDER: Field = field("folder", "Folder", Input::Text).hint("As Porterr sees it, such as /media/audiobooks").needed();
+const FOLDER: Field = field("folder", "Folder", Input::Folder).hint("The folder this library reads").needed();
 const AUDIO_LAYOUT: Field = field("audiobook_layout", "Layout for audiobooks", Input::Layout).default("{authors}/[{series}/][{number} - ]{title}/{file}.{ext}").only(Media::Audiobook);
 const BOOK_LAYOUT: Field = field("book_layout", "Layout for books", Input::Layout).default("{series|title}/[{number:2} - ]{title}.{ext}").only(Media::Book);
 const COMIC_LAYOUT: Field = field("comic_layout", "Layout for comics", Input::Layout).default("{series}/{series}[ Vol.{volume:2}][ Ch.{chapter:3}].{ext}").only(Media::Comic);
@@ -57,6 +58,16 @@ pub static PLAIN: Type = Type {
     fields: &[FOLDER, AUDIO_LAYOUT, BOOK_LAYOUT.default("{authors}/{title}.{ext}"), COMIC_LAYOUT, field("book_formats", "File types for books", Input::Text).hint("Such as epub, pdf. Empty takes everything").only(Media::Book)],
     open: |s, http| open(s, http, App::None),
 };
+
+/// Where files wait for a while after they were removed.
+const ASIDE: &str = ".porterr-removed";
+
+fn hash(p: &Path) -> Result<String> {
+    Ok(crate::hex(&Sha256::digest(std::fs::read(p).with_context(|| format!("Can’t read {}", p.display()))?)))
+}
+fn is_epub(path: &str) -> bool {
+    matches!(media::ext(path).as_str(), "epub" | "kepub")
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum App {
@@ -107,6 +118,60 @@ impl Folder {
             anyhow::bail!("Stump answered: {e}");
         }
         Ok(v["data"].clone())
+    }
+
+    fn name(&self) -> &'static str {
+        match self.app {
+            App::None => "This folder",
+            App::Audiobookshelf => "Audiobookshelf",
+            App::Kavita => "Kavita",
+            App::Stump => "Stump",
+        }
+    }
+    /// Audiobookshelf keeps its own details, and only its API changes them.
+    fn by_api(&self) -> bool {
+        self.app == App::Audiobookshelf && !self.url.is_empty()
+    }
+    fn abs(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+        self.http.request(method, format!("{}/api/{path}", self.url)).bearer_auth(&self.key)
+    }
+    /// What Audiobookshelf calls the item that holds these files.
+    async fn abs_item(&self, work: &Work) -> Result<String> {
+        let first = &work.files.first().context("It has no files")?.path;
+        for library in self.libraries().await? {
+            let v: Value = send("Audiobookshelf", self.abs(reqwest::Method::GET, &format!("libraries/{library}/items?limit=0&minified=1"))).await?.json().await?;
+            // It sees the folder under another path, so compare the part below it.
+            let mut fits: Vec<(usize, &str)> = v["results"].as_array().into_iter().flatten().filter_map(|i| {
+                let rel = i["relPath"].as_str()?.trim_matches('/');
+                (!rel.is_empty() && (first == rel || first.starts_with(&format!("{rel}/")))).then_some((rel.len(), i["id"].as_str()?))
+            }).collect();
+            fits.sort_unstable();
+            if let Some((_, id)) = fits.pop() {
+                return Ok(id.to_owned());
+            }
+        }
+        anyhow::bail!("Audiobookshelf doesn’t list it. Have it scan the library, then try again.")
+    }
+
+    /// Puts files aside, under names that no app reads. Returns their paths.
+    fn put_aside(&self, files: &[String], mark: &str) -> Result<()> {
+        let bin = self.bin(mark)?;
+        for f in files {
+            let (from, to) = (deliver::inside(&self.folder, f)?, deliver::inside(&bin, &format!("{f}.removed"))?);
+            std::fs::create_dir_all(to.parent().context("no folder")?).with_context(|| format!("Porterr may not write in {}", self.folder.display()))?;
+            if let Err(e) = std::fs::rename(&from, &to) {
+                // All of them or none.
+                for f in files.iter().take_while(|x| *x != f) {
+                    let _ = std::fs::rename(deliver::inside(&bin, &format!("{f}.removed"))?, deliver::inside(&self.folder, f)?);
+                }
+                return Err(anyhow::Error::from(e).context(format!("Porterr may not move {}", from.display())));
+            }
+        }
+        Ok(())
+    }
+    fn bin(&self, mark: &str) -> Result<PathBuf> {
+        ensure!(!mark.is_empty() && mark.bytes().all(|c| c.is_ascii_alphanumeric()), "bad mark");
+        Ok(self.folder.join(ASIDE).join(mark))
     }
 
     /// Ids of the libraries to scan, by the name in the settings.
@@ -174,6 +239,126 @@ impl Library for Folder {
     async fn remove(&self, _: &Work, files: &[String]) -> Result<()> {
         let (folder, files) = (self.folder.clone(), files.to_owned());
         tokio::task::spawn_blocking(move || deliver::clear(&folder, &files)).await?
+    }
+
+    fn corrects(&self, work: &Work, media: Media) -> Result<String> {
+        if self.by_api() {
+            return Ok("Changes it in Audiobookshelf".into());
+        }
+        if media == Media::Book && work.files.iter().any(|f| is_epub(&f.path)) {
+            return Ok("Writes it into the EPUB file".into());
+        }
+        let who = self.name();
+        Err(anyhow::anyhow!(match (self.app, media) {
+            (App::Audiobookshelf, _) => "Audiobookshelf keeps its own details. Add its address and key to the connection, or change them there.".into(),
+            (_, Media::Comic) => format!("{who} goes by the names of comic files. Move it within this library to rename them."),
+            _ => format!("{who} goes by the file’s name here. Move it within this library to rename it."),
+        }))
+    }
+    async fn correct(&self, work: &Work, meta: &Meta, media: Media, mark: &str) -> Result<Value> {
+        self.corrects(work, media)?;
+        if self.by_api() {
+            let id = self.abs_item(work).await?;
+            let item: Value = send("Audiobookshelf", self.abs(reqwest::Method::GET, &format!("items/{id}?expanded=1"))).await?.json().await?;
+            let old = &item["media"]["metadata"];
+            let mut new = json!({ "title": meta.title });
+            if !meta.authors.is_empty() {
+                new["authors"] = meta.authors.iter().map(|a| json!({ "name": a })).collect();
+            }
+            if !meta.series.is_empty() {
+                new["series"] = json!([{ "name": meta.series, "sequence": Some(&meta.number).filter(|n| !n.is_empty()) }]);
+            }
+            if !meta.year.is_empty() {
+                new["publishedYear"] = json!(meta.year);
+            }
+            let before: serde_json::Map<String, Value> = new.as_object().into_iter().flatten().map(|(k, _)| (k.clone(), old[k].clone())).collect();
+            send("Audiobookshelf", self.abs(reqwest::Method::PATCH, &format!("items/{id}/media")).json(&json!({ "metadata": new }))).await?;
+            return Ok(json!({ "item": id, "metadata": before }));
+        }
+        let (folder, bin, meta) = (self.folder.clone(), self.bin(mark)?, meta.clone());
+        let files: Vec<String> = work.files.iter().map(|f| f.path.clone()).filter(|p| is_epub(p)).collect();
+        let done = tokio::task::spawn_blocking(move || {
+            let mut done = serde_json::Map::new();
+            // Every copy is written and checked before the first original is touched.
+            let mut ready = vec![];
+            let result = files.iter().try_for_each(|f| {
+                let from = deliver::inside(&folder, f)?;
+                let part = from.with_file_name(format!(".{}.porterr", media::file_name(f)));
+                let changed = crate::epub::write(&from, &part, &meta).with_context(|| media::file_name(f).to_owned());
+                if matches!(changed, Ok(true)) { ready.push((f.clone(), from, part)) } else { let _ = std::fs::remove_file(&part); }
+                changed.map(|_| ())
+            });
+            if let Err(e) = result {
+                ready.iter().for_each(|(_, _, part)| _ = std::fs::remove_file(part));
+                return Err(e);
+            }
+            for (f, from, part) in ready {
+                let aside = bin.join(format!("{f}.removed"));
+                std::fs::create_dir_all(aside.parent().context("no folder")?)?;
+                done.insert(f, json!(hash(&part)?));
+                std::fs::rename(&from, &aside)?;
+                std::fs::rename(&part, &from)?;
+            }
+            anyhow::Ok(done)
+        }).await??;
+        if let Err(e) = self.after(&done.keys().map(|f| self.folder.join(f).display().to_string()).collect::<Vec<_>>()).await {
+            tracing::warn!("{e:#}");
+        }
+        Ok(json!({ "mark": mark, "written": done }))
+    }
+    async fn discard(&self, work: &Work, mark: &str) -> Result<Option<Value>> {
+        // Its entry goes too. Found first, since a scan might get in between.
+        let entry = if self.by_api() { self.abs_item(work).await.ok() } else { None };
+        let mut files: Vec<String> = work.files.iter().map(|f| f.path.clone()).collect();
+        self.put_aside(&files, mark)?;
+        // Covers and notes that only made sense beside it
+        let left = deliver::leftovers(&self.folder, &files);
+        self.put_aside(&left, mark)?;
+        files.extend(left);
+        deliver::clear(&self.folder, &files)?;
+        let paths: Vec<String> = files.iter().map(|f| self.folder.join(f).display().to_string()).collect();
+        let told = match entry {
+            Some(id) => send("Audiobookshelf", self.abs(reqwest::Method::DELETE, &format!("items/{id}"))).await.map(|_| ()),
+            None => self.after(&paths).await,
+        };
+        if let Err(e) = told {
+            tracing::warn!("{e:#}");
+        }
+        Ok(Some(json!({ "mark": mark, "removed": files })))
+    }
+    async fn undo(&self, done: &Value) -> Result<()> {
+        if let Some(id) = done["item"].as_str() {
+            send("Audiobookshelf", self.abs(reqwest::Method::PATCH, &format!("items/{id}/media")).json(&json!({ "metadata": done["metadata"] }))).await?;
+            return Ok(());
+        }
+        let bin = self.bin(done["mark"].as_str().unwrap_or_default())?;
+        let mut back = vec![];
+        for f in done["removed"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            let to = deliver::inside(&self.folder, f)?;
+            ensure!(!to.exists(), "Something else is at {} now.", to.display());
+            back.push((f, to));
+        }
+        for (f, sum) in done["written"].as_object().into_iter().flatten() {
+            let to = deliver::inside(&self.folder, f)?;
+            ensure!(hash(&to).is_ok_and(|h| sum == &h), "{} was moved or changed since.", to.display());
+            back.push((f, to));
+        }
+        for (f, to) in &back {
+            let from = deliver::inside(&bin, &format!("{f}.removed"))?;
+            std::fs::create_dir_all(to.parent().context("no folder")?)?;
+            std::fs::rename(&from, to).with_context(|| format!("Porterr can’t bring back {}", to.display()))?;
+        }
+        self.forget(done).await;
+        if let Err(e) = self.after(&back.iter().map(|(_, p)| p.display().to_string()).collect::<Vec<_>>()).await {
+            tracing::warn!("{e:#}");
+        }
+        Ok(())
+    }
+    async fn forget(&self, done: &Value) {
+        if let Ok(bin) = self.bin(done["mark"].as_str().unwrap_or_default()) {
+            let _ = std::fs::remove_dir_all(&bin);
+            let _ = std::fs::remove_dir(self.folder.join(ASIDE));
+        }
     }
 
     async fn after(&self, paths: &[String]) -> Result<()> {

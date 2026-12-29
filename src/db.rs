@@ -1,9 +1,10 @@
 use crate::conn::{self, Kind, Settings};
 use crate::matcher::Candidate;
 use crate::media::{Media, Meta, WorkFile};
+use crate::recording::Recording;
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, Row, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -37,6 +38,16 @@ ALTER TABLE items ADD COLUMN moves INTEGER NOT NULL DEFAULT 0;
 CREATE TABLE shelf (
   id INTEGER PRIMARY KEY, library_id INTEGER NOT NULL, media TEXT NOT NULL, key TEXT NOT NULL, name TEXT NOT NULL, files TEXT NOT NULL, size INTEGER NOT NULL,
   meta TEXT NOT NULL, candidates TEXT NOT NULL DEFAULT '[]', state TEXT NOT NULL, gone_at INTEGER, UNIQUE (library_id, media, key));
+";
+
+/// Recordings that go to an e-book, and what the assistant suggests.
+const SCHEMA_3: &str = "
+ALTER TABLE items ADD COLUMN files TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE works ADD COLUMN recording TEXT;
+ALTER TABLE deliveries ADD COLUMN picks TEXT NOT NULL DEFAULT '{}';
+CREATE TABLE suggestions (
+  id INTEGER PRIMARY KEY, kind TEXT NOT NULL, ids TEXT NOT NULL, data TEXT NOT NULL, why TEXT NOT NULL, mark TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'open', result TEXT, undo TEXT, created_at INTEGER NOT NULL, done_at INTEGER);
 ";
 
 pub struct Db(Mutex<Connection>);
@@ -116,6 +127,17 @@ pub struct WorkRow {
     pub meta: Option<Meta>,
     /// asking, set or skipped. "unknown" until a work from a library has been looked up.
     pub state: String,
+    /// The parts of an audiobook, once a library had to know them.
+    #[serde(skip)]
+    pub recording: Option<Recording>,
+}
+
+/// What a person chose for a work: the thing inside the app that it belongs to, and the files to send.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Pick {
+    pub home: String,
+    pub title: String,
+    pub files: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -124,11 +146,13 @@ pub struct DeliveryRow {
     pub library_id: i64,
     pub name: String,
     pub label: String,
-    /// waiting, copying, done or failed.
+    /// waiting, asking, copying, done or failed.
     pub state: String,
     pub progress: f64,
     /// Where each work went, by its id. Works in here are not delivered again.
     pub paths: std::collections::BTreeMap<String, Vec<String>>,
+    /// By work. Nothing for one that was left out.
+    pub picks: std::collections::BTreeMap<String, Option<Pick>>,
     pub error: Option<String>,
     pub conflict: bool,
     pub done_at: Option<i64>,
@@ -181,13 +205,13 @@ fn item_row(r: &Row) -> rusqlite::Result<Item> {
     })
 }
 fn work_row(r: &Row) -> rusqlite::Result<WorkRow> {
-    Ok(WorkRow { id: r.get("id")?, name: r.get("name")?, files: json(r.get("files")?), candidates: json(r.get("candidates")?), meta: r.get::<_, Option<String>>("meta")?.and_then(|s| serde_json::from_str(&s).ok()), state: r.get("state")? })
+    Ok(WorkRow { id: r.get("id")?, name: r.get("name")?, files: json(r.get("files")?), candidates: json(r.get("candidates")?), meta: r.get::<_, Option<String>>("meta")?.and_then(|s| serde_json::from_str(&s).ok()), state: r.get("state")?, recording: r.get::<_, Option<String>>("recording")?.and_then(|s| serde_json::from_str(&s).ok()) })
 }
 fn shelf_row(r: &Row) -> rusqlite::Result<ShelfRow> {
     Ok(ShelfRow { id: r.get("id")?, library_id: r.get("library_id")?, media: Media::parse(&r.get::<_, String>("media")?).unwrap_or(Media::Book), name: r.get("name")?, files: json(r.get("files")?), size: r.get::<_, i64>("size")? as u64, meta: json(r.get("meta")?), candidates: json(r.get("candidates")?), state: r.get("state")? })
 }
 fn delivery_row(r: &Row) -> rusqlite::Result<DeliveryRow> {
-    Ok(DeliveryRow { id: r.get("id")?, library_id: r.get("library_id")?, name: r.get("name")?, label: r.get("label")?, state: r.get("state")?, progress: r.get("progress")?, paths: json(r.get("paths")?), error: r.get("error")?, conflict: r.get("conflict")?, done_at: r.get("done_at")? })
+    Ok(DeliveryRow { id: r.get("id")?, library_id: r.get("library_id")?, name: r.get("name")?, label: r.get("label")?, state: r.get("state")?, progress: r.get("progress")?, paths: json(r.get("paths")?), picks: json(r.get("picks")?), error: r.get("error")?, conflict: r.get("conflict")?, done_at: r.get("done_at")? })
 }
 
 impl Db {
@@ -198,12 +222,14 @@ impl Db {
         if version == 0 {
             c.execute_batch(&format!("BEGIN; {SCHEMA} PRAGMA user_version = 1; COMMIT;"))?;
         }
-        if version < 2 {
-            let before = path.with_extension("v1.db");
-            if version == 1 && !before.exists() {
-                c.execute("VACUUM INTO ?1", [before.display().to_string()])?;
+        let before = path.with_extension(format!("v{version}.db"));
+        if (1..3).contains(&version) && !before.exists() {
+            c.execute("VACUUM INTO ?1", [before.display().to_string()])?;
+        }
+        for (n, schema) in [(2, SCHEMA_2), (3, SCHEMA_3)] {
+            if version < n {
+                c.execute_batch(&format!("BEGIN; {schema} PRAGMA user_version = {n}; COMMIT;"))?;
             }
-            c.execute_batch(&format!("BEGIN; {SCHEMA_2} PRAGMA user_version = 2; COMMIT;"))?;
         }
         Ok(Db(Mutex::new(c)))
     }
@@ -282,6 +308,10 @@ impl Db {
         self.all(&format!("SELECT shelf.* FROM shelf JOIN connections c ON c.id = library_id AND c.enabled WHERE gone_at IS NULL AND {filter}"), args, shelf_row)
     }
 
+    /// Every file of a download, also those that no work took.
+    pub fn files(&self, item: i64) -> Result<Vec<WorkFile>> {
+        Ok(json(self.lock().query_row("SELECT files FROM items WHERE id = ?1", [item], |r| r.get(0)).optional()?))
+    }
     pub fn works(&self, item: i64) -> Result<Vec<WorkRow>> {
         self.all("SELECT * FROM works WHERE item_id = ?1 ORDER BY id", &[&item], work_row)
     }

@@ -43,7 +43,7 @@ const FIELDS: &[Field] = &[
     field("book_category", "Category for books", Input::Text).default("books").only(Media::Book),
     field("comic_category", "Category for comics", Input::Text).default("comics").only(Media::Comic),
     field("remote_folder", "Download folder in qBittorrent", Input::Text).hint("Only when both see the same files under different paths, such as /downloads"),
-    field("local_folder", "The same folder in Porterr", Input::Text).hint("Such as /media/downloads/torrents"),
+    field("local_folder", "The same folder in Porterr", Input::Folder),
 ];
 
 fn category(m: Media) -> &'static str {

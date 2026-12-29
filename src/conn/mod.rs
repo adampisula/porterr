@@ -1,12 +1,14 @@
 //! Connections: everything Porterr talks to. A type is one module that describes its own settings
 //! and opens a connection from them. To add a type, write the module and list it in `TYPES`.
 
+mod assistant;
 mod folder;
 mod lookups;
 mod notify;
 mod qbittorrent;
 mod tandem;
 
+use crate::db::Pick;
 use crate::deliver::Progress;
 use crate::media::{Media, Meta, Shelved, Work};
 use crate::torrent::Torrent;
@@ -24,6 +26,7 @@ pub enum Kind {
     Library,
     Lookup,
     Notifier,
+    Assistant,
 }
 
 impl Kind {
@@ -33,10 +36,11 @@ impl Kind {
             Kind::Library => "library",
             Kind::Lookup => "lookup",
             Kind::Notifier => "notifier",
+            Kind::Assistant => "assistant",
         }
     }
     pub fn parse(s: &str) -> Option<Kind> {
-        [Kind::Client, Kind::Library, Kind::Lookup, Kind::Notifier].into_iter().find(|k| k.word() == s)
+        [Kind::Client, Kind::Library, Kind::Lookup, Kind::Notifier, Kind::Assistant].into_iter().find(|k| k.word() == s)
     }
 }
 
@@ -49,6 +53,8 @@ pub enum Input {
     Secret,
     Toggle,
     Layout,
+    /// A folder that Porterr sees.
+    Folder,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -107,6 +113,8 @@ pub static TYPES: &[&Type] = &[
     &lookups::COMIC_VINE,
     &notify::NTFY,
     &notify::WEBHOOK,
+    &assistant::OPENAI,
+    &assistant::CLAUDE,
 ];
 
 pub fn type_of(id: &str) -> Result<&'static Type> {
@@ -120,6 +128,7 @@ pub enum Open {
     Library(Arc<dyn Library>),
     Lookup(Arc<dyn Lookup>),
     Notifier(Arc<dyn Notifier>),
+    Assistant(Arc<dyn Assistant>),
 }
 
 impl Open {
@@ -130,6 +139,7 @@ impl Open {
             Open::Library(c) => c.test().await,
             Open::Lookup(c) => c.test().await,
             Open::Notifier(c) => c.test().await,
+            Open::Assistant(c) => c.test().await,
         }
     }
 }
@@ -168,6 +178,8 @@ pub struct Delivery<'a> {
     pub work: &'a Work,
     pub meta: &'a Meta,
     pub media: Media,
+    /// What a person chose, for a library that asks.
+    pub pick: Option<&'a Pick>,
     /// Overwrite files that differ.
     pub replace: bool,
     pub progress: Progress,
@@ -198,6 +210,54 @@ pub trait Library: Send + Sync {
     async fn fetch(&self, work: &Work, scratch: &Path) -> Result<PathBuf>;
     /// Deletes files of a listed work.
     async fn remove(&self, work: &Work, files: &[String]) -> Result<()>;
+
+    /// Whether a person has to choose what in the app a work belongs to, see `homes`.
+    fn asks(&self, _: Media) -> bool {
+        false
+    }
+    /// What a work can belong to.
+    async fn homes(&self) -> Result<Vec<Home>> {
+        Ok(vec![])
+    }
+    /// Whether the copy it makes can stand in for the original.
+    fn keeps(&self, _: Media) -> bool {
+        true
+    }
+
+    /// How `correct` changes what the app shows. The error says what to do by hand instead.
+    fn corrects(&self, work: &Work, media: Media) -> Result<String>;
+    /// Changes what the app shows for a listed work. Returns what `undo` needs. `mark` names this change.
+    async fn correct(&self, work: &Work, meta: &Meta, media: Media, mark: &str) -> Result<Value>;
+    /// Takes a listed work out. Returns what `undo` needs, or nothing when it is gone for good.
+    async fn discard(&self, work: &Work, mark: &str) -> Result<Option<Value>>;
+    async fn undo(&self, done: &Value) -> Result<()>;
+    /// Drops what `undo` would have needed.
+    async fn forget(&self, _done: &Value) {}
+}
+
+/// Something in an app that other files can be added to, such as an e-book that gets a recording.
+#[derive(Debug, Clone, Serialize)]
+pub struct Home {
+    pub id: String,
+    pub meta: Meta,
+    /// How long it takes to read it aloud, as far as the app knows.
+    pub seconds: Option<u64>,
+    /// Whether it has a recording.
+    pub taken: bool,
+}
+
+#[async_trait]
+pub trait Assistant: Send + Sync {
+    /// Answers with JSON that should fit the schema, which nobody guarantees.
+    async fn ask(&self, system: &str, text: &str, schema: &Value) -> Result<String>;
+    /// How many titles to show it at a time.
+    fn batch(&self) -> usize;
+    async fn test(&self) -> Result<String> {
+        let schema = serde_json::json!({ "type": "object", "properties": { "word": { "type": "string" } }, "required": ["word"], "additionalProperties": false });
+        let said = self.ask("Answer with JSON only.", "Answer with {\"word\": \"ready\"}.", &schema).await?;
+        anyhow::ensure!(crate::assist::json_in(&said).is_some_and(|v| v["word"].is_string()), "It answered, but not in the form Porterr asked for. A larger model may do better.");
+        Ok("Connected, and it answers".into())
+    }
 }
 
 /// Something a library holds.
@@ -379,7 +439,7 @@ mod tests {
             }
             let s = Settings::accept(t, &input, None).unwrap();
             let open = (t.open)(&s, &client).unwrap();
-            let same = matches!((&open, t.kind), (Open::Client(_), Kind::Client) | (Open::Library(_), Kind::Library) | (Open::Lookup(_), Kind::Lookup) | (Open::Notifier(_), Kind::Notifier));
+            let same = matches!((&open, t.kind), (Open::Client(_), Kind::Client) | (Open::Library(_), Kind::Library) | (Open::Lookup(_), Kind::Lookup) | (Open::Notifier(_), Kind::Notifier) | (Open::Assistant(_), Kind::Assistant));
             assert!(same, "{} opens as another kind", t.id);
         }
     }

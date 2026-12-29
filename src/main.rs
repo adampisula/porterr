@@ -1,12 +1,15 @@
 mod api;
+mod assist;
 mod auth;
 mod conn;
 mod db;
 mod deliver;
 mod engine;
+mod epub;
 mod layout;
 mod matcher;
 mod media;
+mod recording;
 mod shelf;
 mod torrent;
 
@@ -37,10 +40,12 @@ pub fn random_token() -> String {
 /// Trusts the system's certificates, and those in `PORTERR_CA` for a home network's own CA.
 pub fn http_client() -> Result<reqwest::Client> {
     let mut certs = rustls_native_certs::load_native_certs().certs;
-    if let Some(file) = env("PORTERR_CA") {
+    // The compose file mounts the server's own certificates here.
+    let usual = "/etc/porterr/ca.crt";
+    if let Some(file) = env("PORTERR_CA").or_else(|| std::path::Path::new(usual).is_file().then(|| usual.into())) {
         let more = rustls_native_certs::load_certs_from_paths(Some(file.as_ref()), None);
         if let Some(e) = more.errors.first() {
-            tracing::warn!("PORTERR_CA: {e}");
+            tracing::warn!("{file}: {e}");
         }
         certs.extend(more.certs);
     }
@@ -72,6 +77,7 @@ async fn main() -> Result<()> {
             let file = data.join("porterr.db");
             let db = db::Db::open(&file).with_context(|| format!("can't open {}. Does the folder belong to the user Porterr runs as?", file.display()))?;
             let app = api::App::new(db, http_client()?, env("PORTERR_PUBLIC_URL").map(|u| u.trim_end_matches('/').to_owned()), data);
+            assist::resume(&app);
             let listener = tokio::net::TcpListener::bind(&listen).await.with_context(|| format!("can't listen on {listen}"))?;
             info!("Porterr {VERSION} listens on {listen}");
             let router = api::router(app.clone());

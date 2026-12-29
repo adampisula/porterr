@@ -1,6 +1,8 @@
 import { For, Show, createEffect, createMemo, createResource, createSignal, on } from 'solid-js';
 import { createStore, unwrap } from 'solid-js/store';
 import { useSearchParams } from '@solidjs/router';
+import Up from 'lucide-solid/icons/corner-left-up';
+import Dir from 'lucide-solid/icons/folder';
 import Plus from 'lucide-solid/icons/plus';
 import { type Conn, type ConnType, type Field, type Kind, type Media, act, api, beat, loadState, mediaPlural } from './api';
 import { MediaChips } from './queue';
@@ -11,6 +13,7 @@ const groups: { kind: Kind; title: string; add: string; one: string; about: stri
   { kind: 'library', title: 'Libraries', add: 'Add library', one: 'a library', about: 'Every library that takes a type gets its own copy, in its own layout.' },
   { kind: 'lookup', title: 'Lookups', add: 'Add lookup', one: 'a lookup', about: 'Asked what a book is. More of them means fewer questions for you.' },
   { kind: 'notifier', title: 'Notifications', add: 'Add notification', one: 'a notification', about: 'Told when something needs you.' },
+  { kind: 'assistant', title: 'Assistant', add: 'Add assistant', one: 'an assistant', about: 'Optional. A language model that looks through your libraries and suggests how to tidy them.' },
 ];
 type Draft = { id: number; type: string; name: string; label: string; enabled: boolean; receives: boolean; media: Media[]; settings: Record<string, string | boolean>; secrets: string[] };
 
@@ -107,7 +110,7 @@ function Form(p: { type: ConnType; d: Draft; set: (d: Partial<Draft>) => void; p
         <Show when={p.type.kind === 'library'}><label class="field"><span>Short name</span><input class="input caps" maxlength="4" placeholder={p.type.label} value={p.d.label} onInput={(e) => p.set({ label: e.currentTarget.value })} /></label></Show>
       </div>
       <Show when={p.type.media.length > 1}><div class="field"><span>Takes</span><MediaChips value={p.d.media} allowed={p.type.media} onChange={(media) => p.set({ media })} /></div></Show>
-      <For each={usual()}>{(f) => <Text f={f} d={p.d} put={p.put} />}</For>
+      <For each={usual()}>{(f) => f.input === 'folder' ? <Folder f={f} d={p.d} put={p.put} /> : <Text f={f} d={p.d} put={p.put} />}</For>
       <Show when={shown().some((f) => f.input === 'layout')}>
         <For each={shown().filter((f) => f.input === 'layout')}>{(f) => (
           <label class="field"><span>{f.label}</span><input class="input" spellcheck={false} autocapitalize="off" value={String(p.d.settings[f.key] ?? '')} placeholder={f.default} onInput={(e) => p.put(f.key, e.currentTarget.value)} />
@@ -131,6 +134,36 @@ function Form(p: { type: ConnType; d: Draft; set: (d: Partial<Draft>) => void; p
       </div>
       </div>
     </>
+  );
+}
+
+type Listing = { path: string; found: boolean; parent: string | null; folders: string[] };
+/** A folder as Porterr sees it, typed or chosen. */
+function Folder(p: { f: Field; d: Draft; put: (k: string, v: string) => void }) {
+  const value = () => String(p.d.settings[p.f.key] ?? '');
+  const [open, setOpen] = createSignal(false);
+  const [list] = createResource(() => open() && (value().startsWith('/') ? value() : '/'), (path) => api<Listing>('GET', `/api/folders?path=${encodeURIComponent(path)}`));
+  const at = () => (list.error ? null : list.latest);
+  const enter = (name: string) => p.put(p.f.key, `${at()!.path.replace(/\/$/, '')}/${name}`);
+  return (
+    <div class="field"><span id={`f-${p.f.key}`}>{p.f.label}<Show when={!p.f.required}><i> optional</i></Show></span>
+      <div class="pair"><input class="input" aria-labelledby={`f-${p.f.key}`} autocomplete="off" autocapitalize="off" spellcheck={false} value={value()} placeholder={p.f.default} onInput={(e) => p.put(p.f.key, e.currentTarget.value)} /><button type="button" class="btn" aria-expanded={open()} onClick={() => setOpen(!open())}>{open() ? 'Close' : 'Browse'}</button></div>
+      <Show when={open()}>
+        <div class="browse" aria-busy={list.loading}>
+          <Show when={at()} fallback={<p class={list.error ? 'bad' : 'muted'}>{list.error ? (list.error as Error).message : 'Loading'}</p>}>{(l) => (
+            <>
+              <p class="sub wrap">{l().found ? l().path : <>There is no {value()}. This is {l().path}</>}</p>
+              <ul>
+                <Show when={l().parent}><li><button type="button" onClick={() => p.put(p.f.key, l().parent!)}><Up class="i" aria-hidden="true" />Up</button></li></Show>
+                <For each={l().folders} fallback={<li class="muted">No folders in here</li>}>{(n) => <li><button type="button" onClick={() => enter(n)}><Dir class="i" aria-hidden="true" />{n}</button></li>}</For>
+              </ul>
+            </>
+          )}</Show>
+          <p class="sub">A folder is missing? Add it under “volumes” in Porterr’s compose file.</p>
+        </div>
+      </Show>
+      <Show when={p.f.hint}><small>{p.f.hint}</small></Show>
+    </div>
   );
 }
 

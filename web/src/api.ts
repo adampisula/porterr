@@ -9,8 +9,8 @@ export type Meta = {
 export type Candidate = { meta: Meta; source: string; score: number; why: string };
 export type Work = { id: number; name: string; files: { path: string; size: number }[]; candidates: Candidate[]; meta: Meta | null; state: 'asking' | 'set' | 'skipped' };
 export type Delivery = {
-  id: number; library_id: number; name: string; label: string; state: 'waiting' | 'copying' | 'done' | 'failed';
-  progress: number; paths: Record<string, string[]>; error: string | null; conflict: boolean; done_at: number | null;
+  id: number; library_id: number; name: string; label: string; state: 'waiting' | 'asking' | 'copying' | 'done' | 'failed';
+  progress: number; paths: Record<string, string[]>; picks: Record<string, { title: string } | null>; error: string | null; conflict: boolean; done_at: number | null;
 };
 export type Item = {
   id: number; media: Media; name: string; title: string; author: string; cover: string; running: boolean;
@@ -22,12 +22,12 @@ export type Item = {
 /** A title in a library, short for the list and in full. */
 export type Shelved = { id: number; library_id: number; media: Media; group: string; title: string; author: string; series: string; number: string; cover: string; size: number; files: number; state: 'new' | 'sure' | 'unsure' | 'set' };
 export type ShelvedFull = { id: number; library_id: number; media: Media; name: string; files: { path: string; size: number }[]; size: number; meta: Meta; candidates: Candidate[]; state: Shelved['state']; folder: string | null };
-export type Kind = 'client' | 'library' | 'lookup' | 'notifier';
+export type Kind = 'client' | 'library' | 'lookup' | 'notifier' | 'assistant';
 export type ConnInfo = { id: number; kind: Kind; type: string; name: string; label: string; media: Media[]; enabled: boolean; receives: boolean; error: string | null };
 export type Conn = ConnInfo & { settings: Record<string, string | boolean>; secrets: string[]; checked_at: number | null };
-export type Field = { key: string; label: string; input: 'text' | 'url' | 'secret' | 'toggle' | 'layout'; hint: string; default: string; required: boolean; media: Media | null };
+export type Field = { key: string; label: string; input: 'text' | 'url' | 'secret' | 'toggle' | 'layout' | 'folder'; hint: string; default: string; required: boolean; media: Media | null };
 export type ConnType = { id: string; kind: Kind; name: string; label: string; about: string; media: Media[]; fields: Field[] };
-export type State = { items: Item[]; connections: ConnInfo[]; shelf: { version: number; reading: number[]; left: number; errors: Record<string, string> } };
+export type State = { items: Item[]; connections: ConnInfo[]; shelf: { version: number; reading: number[]; left: number; errors: Record<string, string> }; assist: number };
 export type Me = { setup: boolean; user: { id: number; name: string; admin: boolean } | null; version: string };
 export type Inspected = { name: string; size?: number; files?: number; media?: Media | null; known?: number | null; error?: string };
 
@@ -134,6 +134,11 @@ export function bytes(n: number) {
   if (n < 1e6) return `${Math.max(1, Math.round(n / 1e3))} KB`;
   return n < 1e9 ? `${(n / 1e6).toFixed(n < 1e7 ? 1 : 0)} MB` : `${(n / 1e9).toFixed(1)} GB`;
 }
+/** A length of time, for recordings. */
+export function hours(s: number) {
+  const m = Math.round(s / 60);
+  return m < 1 ? `${Math.round(s)} s` : m < 60 ? `${m} min` : `${Math.floor(m / 60)} h${m % 60 ? ` ${m % 60} min` : ''}`;
+}
 export const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 export const percent = (p: number) => `${Math.floor(p * 100)}%`;
 function left(s: number) {
@@ -141,6 +146,10 @@ function left(s: number) {
   if (s < 5400) return `${Math.round(s / 60)} min left`;
   return s < 172_800 ? `${Math.round(s / 3600)} h left` : `${Math.round(s / 86_400)} days left`;
 }
+
+/** Deliveries that need to know something, each with the works it asks about. */
+export const asking = (i: Item) => i.running ? [] : i.deliveries.filter((d) => d.state === 'asking').flatMap((d) => i.works.filter((w) => w.state === 'set' && !(w.id in d.picks)).map((work) => ({ delivery: d, work })));
+export const needsAnswer = (i: Item) => !i.running && (i.state === 'review' || asking(i).length > 0);
 
 /** What is going on with an item, in a few words. */
 export function status(i: Item): string {

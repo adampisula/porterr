@@ -3,7 +3,7 @@
 
     cargo build && python3 tests/e2e.py
 """
-import hashlib, io, json, os, pathlib, shutil, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request, uuid, zipfile
+import hashlib, io, json, os, pathlib, re, shutil, struct, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request, uuid, zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -41,9 +41,15 @@ def epub(title, author):
     return b.getvalue()
 
 
+def wav(seconds):
+    n = seconds * 100
+    return b"RIFF" + struct.pack("<I", 36 + n) + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 1, 100, 100, 1, 8) + b"data" + struct.pack("<I", n) + b"\x80" * n
+
+
 class Fake(BaseHTTPRequestHandler):
     """qBittorrent, Audiobookshelf, Kavita, Stump, Tandem and ntfy at once."""
     torrents, seen, down, tandem_ok, logins, books = {}, [], False, False, 0, {}
+    extra, imports, lose, abs_items, said, asked, model_down = {}, {}, False, {}, [], [], False
 
     def log_message(self, *a): pass
 
@@ -83,10 +89,35 @@ class Fake(BaseHTTPRequestHandler):
             if p.endswith("torrents/files"):
                 t = c.torrents[q["hash"][0]]
                 return self.answer(200, [{"name": n, "size": s, "priority": pr} for n, s, pr in t["files"]])
+        if p == "/v1/chat/completions":
+            if b'\\"ready' in body: return self.answer(200, {"choices": [{"finish_reason": "stop", "message": {"content": '{"word": "ready"}'}}]})
+            c.asked.append(json.loads(body))
+            if c.model_down: return self.answer(500, b"no memory")
+            text = c.said[len(c.asked) - 1](c.asked[-1]["messages"][1]["content"]) if len(c.asked) <= len(c.said) else '{"suggestions": []}'
+            return self.answer(200, {"choices": [{"finish_reason": "stop", "message": {"content": text}}]})
+        if p == "/v1/models": return self.answer(200, {"data": [{"id": "m"}]})
+        if p == "/api/libraries/l1/items": return self.answer(200, {"results": [{"id": i, "relPath": x["relPath"]} for i, x in c.abs_items.items()]})
+        if p.startswith("/api/items/"):
+            i = p.split("/")[3]
+            if i not in c.abs_items: return self.answer(404)
+            if self.command == "DELETE": del c.abs_items[i]; return self.answer(200)
+            if self.command == "PATCH": c.abs_items[i]["metadata"].update(json.loads(body)["metadata"])
+            return self.answer(200, {"id": i, "media": {"metadata": c.abs_items[i]["metadata"]}})
+        if m := re.fullmatch(r"/api/v1/admin/books/(\w+)/audiobook", p):
+            mine = c.imports.setdefault(m[1], [])
+            if self.command == "POST":
+                got = [f.decode() for f in re.findall(rb'filename="([^"]*)"', body)]
+                mine.append({"state": "queued", "files": got[:1] if c.lose else got})
+                return self.answer(202, mine[-1])
+            return self.answer(200, {"imports": mine})
         if p == "/api/libraries": return self.answer(200, {"libraries": [{"id": "l1", "name": "Audiobooks"}, {"id": "l2", "name": "Podcasts"}]})
         if p == "/api/v1/books":
             if not c.tandem_ok: return self.answer(401, {"error": "no"})
-            return self.answer(201 if self.command == "POST" else 200, {"books": [{"id": i, "title": t, "author": a, "status": "ready", "series": None, "year": 1815} for i, (t, a, _) in c.books.items()]})
+            return self.answer(201 if self.command == "POST" else 200, {"books": [{"id": i, "title": t, "author": a, "status": "ready", "series": None, "year": 1815, "language": "en", "est_duration_ms": 40_000, "has_audiobook": i in c.imports, **c.extra.get(i, {})} for i, (t, a, _) in c.books.items()]})
+        if p.startswith("/api/v1/books/") and self.command == "PATCH":
+            old = c.books[p.split("/")[4]]; new = json.loads(body)
+            c.books[p.split("/")[4]] = (new.get("title", old[0]), new.get("author", old[1]), old[2])
+            c.extra.setdefault(p.split("/")[4], {}).update({x: new[x] for x in ("series", "series_index", "year") if x in new}); return self.answer(200)
         if p.startswith("/api/v1/books/") and self.command == "DELETE": return self.answer(204 if c.books.pop(p.split("/")[4], None) else 404)
         if p.startswith("/opds/books/"):
             if self.headers.get("authorization") != "Basic bWU6cHc=": return self.answer(401)
@@ -96,7 +127,7 @@ class Fake(BaseHTTPRequestHandler):
             return self.answer(200, {"data": {"libraries": {"nodes": [{"id": "s1", "name": "Comics"}]}}})
         if p == "/api/Account": return self.answer(200, {"username": "me", "roles": ["Admin"]})
         self.answer(200, {})
-    do_GET = do_POST = do_DELETE = handle_any
+    do_GET = do_POST = do_DELETE = do_PATCH = handle_any
 
 
 def put(name, files, progress=1, skip=()):
@@ -300,13 +331,16 @@ def run(B, F):
     assert i["name"] == "later"
 
     libraries(B, F, me, bob, tool, conn, get, state, add, k, s, n)
+    recordings(F, me, bob, get, state, add, a, n)
+    assistant(F, me, bob, conn, a, k, n)
+    folders(me, bob)
 
     # Removing a library leaves its history
     ok(me("DELETE", f"/api/connections/{k['id']}"))
     h_ = ok(me("GET", "/api/history?q=emma"))["items"]
     assert h_[-1]["deliveries"][0]["name"] == "Kavita", h_
     ok(me("PUT", "/api/users/2", {"password": "new password"})); assert bob("GET", "/api/state")[0] == 401
-    assert not list(LIB.rglob(".*porterr*")), "nothing half copied is left"
+    assert not list(LIB.rglob(".*.porterr*")), "nothing half copied is left"
     print("audiobooks, trouble, sharing and history ok")
 
 
@@ -397,5 +431,136 @@ def libraries(B, F, me, bob, tool, conn, get, state, add, k, s, n):
     print("existing libraries, copying and moving ok")
 
 
-main()
-print("all ok")
+
+def recordings(F, me, bob, get, state, add, a, n):
+    """A recording goes to the e-book a person picks, with the files that person saw, or not at all."""
+    ok(me("PUT", f"/api/connections/{n['id']}", {"type": "tandem", "name": "Tandem", "media": ["book", "audiobook"], "settings": {"url": F, "key": "", "username": "me", "password": "pw"}}))
+    ok(me("PUT", f"/api/connections/{a['id']}", {"type": "audiobookshelf", "name": "Audiobookshelf", "media": ["audiobook"], "enabled": False, "settings": {"folder": str(LIB / "abs"), "url": F, "key": "", "library": "audiobooks"}}))
+    Fake.books.update({"b_dune": ("Dune", "Frank Herbert", b""), "b_mess": ("Dune Messiah", "Frank Herbert", b""), "b_emma": ("Emma", "Jane Austen", b"")})
+    sent = lambda: [b for m, p, b in Fake.seen if m == "POST" and p.endswith("/audiobook")]
+    data, _ = put("Frank Herbert - Dune Messiah", {"CD 1/01 - One.wav": wav(12), "CD 1/02 - Two.wav": wav(11), "CD 2/01 - Three.wav": wav(10), "CD 2/02 - Four.wav": wav(9), "cover.jpg": b"c", "Sample/sample.wav": wav(1)})
+    i = add(data, bob, media="audiobook"); it = state(i, "review")
+    if it["works"][0]["state"] == "asking":
+        ok(me("PUT", f"/api/works/{it['works'][0]['id']}", {"meta": {"title": "Dune Messiah", "authors": ["Frank Herbert"], "narrator": "Scott Brick"}})); it = state(i, "review")
+    d, w = it["deliveries"][0], it["works"][0]
+    assert d["state"] == "asking" and not sent(), "nothing is sent before someone picked"
+    until("the question was sent", lambda: any(p == "/" and "Which e-book does “Dune Messiah” belong to?" in json.loads(b or b"{}").get("title", "") for _, p, b in Fake.seen))
+    url = f"/api/deliveries/{d['id']}/homes/{w['id']}"
+    q = ok(bob("GET", url)); names = [h["title"] for h in q["homes"]]
+    assert names[0] == "Dune Messiah" and set(names) == {"Dune", "Dune Messiah", "Emma"} and q["homes"][0]["seconds"] == 40, q
+    parts = q["recording"]["parts"]
+    assert [p["path"].split("/", 1)[1] for p in parts if p["on"]] == ["CD 1/01 - One.wav", "CD 1/02 - Two.wav", "CD 2/01 - Three.wav", "CD 2/02 - Four.wav"], parts
+    assert [p["seconds"] for p in parts if p["on"]] == [12, 11, 10, 9] and not q["recording"]["doubts"], q["recording"]
+    good = [p["path"] for p in parts if p["on"]]
+    for bad in ({"home": "b_nope", "files": good}, {"home": "b_mess", "files": []}, {"home": "b_mess", "files": good + ["../../etc/passwd"]}):
+        assert me("PUT", url, bad)[0] == 400, bad
+    # The suggestion was wrong here, so another one is taken. Tandem loses files at first.
+    Fake.lose = True
+    ok(bob("PUT", url, {"home": "b_dune", "files": good})); it = state(i, "failed"); assert "took only 1 of 4" in it["deliveries"][0]["error"], it
+    Fake.lose = False; Fake.imports.clear()
+    ok(me("POST", f"/api/items/{i}/retry", {})); it = state(i, "done")
+    assert Fake.imports["b_dune"][0]["files"] == ["CD 1/01 - One.wav", "CD 1/02 - Two.wav", "CD 2/01 - Three.wav", "CD 2/02 - Four.wav"], Fake.imports
+    assert b"Read by" in sent()[-1] or b"Audiobook" in sent()[-1]; assert "Dune" in str(it["deliveries"][0]["paths"]) and "b_mess" not in Fake.imports
+    assert me("GET", url)[0] == 404, "the question is settled"
+
+    # A part is missing: it says so. Leaving it out sends nothing
+    data, _ = put("Jane Austen - Emma", {"Emma 01.wav": wav(5), "Emma 02.wav": wav(5), "Emma 04.wav": wav(5)})
+    i = add(data, media="audiobook"); it = state(i, "review")
+    if it["works"][0]["state"] == "asking":
+        ok(me("PUT", f"/api/works/{it['works'][0]['id']}", {"meta": {"title": "Emma", "authors": ["Jane Austen"]}})); it = state(i, "review")
+    url = f"/api/deliveries/{it['deliveries'][0]['id']}/homes/{it['works'][0]['id']}"
+    assert any("3" in x and "missing" in x for x in ok(me("GET", url))["recording"]["doubts"]), ok(me("GET", url))
+    many = len(sent()); ok(me("PUT", url, {"home": None})); state(i, "done"); assert len(sent()) == many
+    ok(me("PUT", f"/api/connections/{a['id']}", {"type": "audiobookshelf", "name": "Audiobookshelf", "media": ["audiobook"], "enabled": True, "settings": {"folder": str(LIB / "abs"), "url": F, "key": "", "library": "audiobooks"}}))
+    print("recordings for e-books ok")
+
+
+def assistant(F, me, bob, conn, a, k, n):
+    """It suggests, a person decides, and what it did can be undone."""
+    assert ok(me("GET", "/api/assist")) == {"assistant": None, "run": None, "suggestions": []} and me("POST", "/api/assist", {})[0] == 400
+    assert "Connected" in ok(me("POST", "/api/connections/test", {"type": "openai", "media": [], "settings": {"url": F, "model": "m", "batch": "40"}}))["ok"]
+    Fake.asked.clear()
+    kav = LIB / "kav"
+    for p, d in {"emma_final/emma_final.epub": epub("emma_final", "Austen Jane"), "Emma copy/Emma.epub": epub("Emma", "Jane Austen")}.items(): (kav / p).parent.mkdir(parents=True, exist_ok=True); (kav / p).write_bytes(d)
+    Fake.abs_items["li_1"] = {"relPath": "Andy Weir/Project Hail Mary", "metadata": {"title": "PHM", "authors": [{"name": "A Weir"}], "series": [], "publishedYear": "2020"}}
+    ok(me("POST", "/api/shelf/read", {})); time.sleep(0.3)
+    def quiet(): st = ok(me("GET", "/api/state"))["shelf"]; return not st["reading"] and not st["left"]
+    until("the libraries are read", quiet)
+    shelf = lambda: ok(me("GET", "/api/shelf"))
+    def one(title, lib): found = [r for r in shelf() if r["library_id"] == lib and r["title"] == title]; assert found, (title, shelf()); return found[-1]["id"]  # the newest
+    bad, copy, emma, ph, tan = one("emma_final", k["id"]), one("Emma", k["id"]), one("Emma!", k["id"]), one("Project Hail Mary", a["id"]), one("Dune Messiah", n["id"])
+    blank = {"title": "", "author": "", "series": "", "number": "", "year": "", "to": "", "keep": 0, "reason": "Because."}
+    say = lambda *l: json.dumps({"suggestions": [{**blank, **x} for x in l]})
+    Fake.said = [lambda text: "<think>{hm}</think>```json\n" + say(
+        {"action": "correct", "ids": [bad], "title": "Emma", "author": "Jane Austen", "year": "1815"},
+        {"action": "correct", "ids": [ph], "series": "Hail", "number": "1", "reason": "It is in a series."},
+        {"action": "correct", "ids": [tan], "title": "Dune Messiah", "author": "Frank Herbert", "reason": "Nothing new"},
+        {"action": "correct", "ids": [tan], "series": "Dune", "number": "2"},
+        {"action": "remove", "ids": [copy], "keep": emma, "reason": "It is there twice."},
+        {"action": "remove", "ids": [tan], "keep": emma, "reason": "not even the same book"},
+        {"action": "remove", "ids": [one("Dune Messiah", k["id"])], "keep": tan, "reason": "in another library"},
+        {"action": "move", "ids": [ph], "to": "TAN", "reason": "asked for"},
+        {"action": "remove", "ids": [emma], "keep": emma}, {"action": "remove", "ids": [99999], "keep": emma},
+        {"action": "move", "ids": [emma], "to": "nowhere"}, {"action": "explode", "ids": [emma]},
+        {"action": "advise", "ids": [ph], "reason": "Artemis is missing."}) + "\n```"]
+    c = ok(conn("openai", [], url=F, model="m", batch="1000"))
+    assert bob("GET", "/api/assist")[0] == 403 and bob("POST", "/api/assist", {})[0] == 403
+    view = lambda: ok(me("GET", "/api/assist"))
+    look = lambda **f: (ok(me("POST", "/api/assist", f)), until("it is done looking", lambda: not view()["run"]["working"]))
+    look(wish="tidy | up"); v = view(); assert not v["run"]["error"], v
+    prompt = Fake.asked[0]["messages"][1]["content"]; assert "tidy | up" in prompt and f"{bad}" in prompt and Fake.asked[0]["response_format"]["type"] == "json_schema"
+    got = sorted((x["kind"], x["titles"][0]["title"]) for x in v["suggestions"])
+    # With a wish, another library's copy may go too. It is still only a suggestion.
+    assert got == [("advise", "Project Hail Mary"), ("correct", "Dune Messiah"), ("correct", "Project Hail Mary"), ("correct", "emma_final"), ("remove", "Dune Messiah"), ("remove", "Emma")], got
+    pick = lambda kind, title: next(x for x in view()["suggestions"] if (x["kind"], x["titles"][0]["title"] if x["titles"] else (x["meta"] or {}).get("title")) == (kind, title))
+    assert (kav / "Emma copy/Emma.epub").exists() and Fake.abs_items["li_1"]["metadata"]["title"] == "PHM", "suggesting changes nothing"
+    def do(x):
+        ok(me("POST", f"/api/assist/{x['id']}", {}))
+        return until("it is carried out", lambda: next((y for y in view()["suggestions"] if y["id"] == x["id"] and y["state"] in ("done", "failed")), None))
+    # In an EPUB
+    old = (kav / "emma_final/emma_final.epub").read_bytes(); x = do(pick("correct", "emma_final")); assert x["state"] == "done" and x["undo"], x
+    opf = zipfile.ZipFile(kav / "emma_final/emma_final.epub").read("o.opf").decode(); assert "<dc:title>Emma</dc:title>" in opf and "Jane Austen" in opf, opf
+    ok(me("POST", f"/api/assist/{x['id']}/undo", {})); assert (kav / "emma_final/emma_final.epub").read_bytes() == old and one("emma_final", k["id"]) == bad
+    # In Audiobookshelf and Tandem
+    x = do(pick("correct", "Project Hail Mary")); assert x["state"] == "done", x
+    assert Fake.abs_items["li_1"]["metadata"]["series"] == [{"name": "Hail", "sequence": "1"}] and Fake.abs_items["li_1"]["metadata"]["title"] == "Project Hail Mary"
+    ok(me("POST", f"/api/assist/{x['id']}/undo", {})); assert Fake.abs_items["li_1"]["metadata"]["title"] == "PHM" and Fake.abs_items["li_1"]["metadata"]["series"] == []
+    x = do(pick("correct", "Dune Messiah")); assert x["state"] == "done" and any(m == "PATCH" and p == "/api/v1/books/b_mess" and json.loads(b)["series_index"] == 2 for m, p, b in Fake.seen), x
+    # Removing keeps the files aside
+    twin = (kav / "Emma copy/Emma.epub").read_bytes(); x = do(pick("remove", "Emma")); assert x["state"] == "done" and x["undo"], x
+    assert not (kav / "Emma copy").exists() and (kav / "Emma!/Emma!.epub").exists() and any(p.name == "Emma.epub.removed" for p in kav.rglob("*"))
+    until("it left the shelf", lambda: not any(r["id"] == copy for r in shelf()))
+    ok(me("POST", f"/api/assist/{x['id']}/undo", {})); assert (kav / "Emma copy/Emma.epub").read_bytes() == twin
+    # What was dismissed or undone does not come back, and copies in two libraries are fine
+    ok(me("DELETE", f"/api/assist/{pick('advise', 'Project Hail Mary')['id']}"))
+    ok(me("POST", "/api/shelf/read", {})); time.sleep(0.3); until("the libraries are read", quiet)
+    Fake.said = [Fake.said[0]]; Fake.asked.clear(); look(); left = [(x["kind"], x["titles"][0]["title"]) for x in view()["suggestions"] if x["state"] == "open"]
+    assert left == [], left
+    # A last copy never goes because of a stale suggestion
+    copy = one("Emma", k["id"]); emma = one("Emma!", k["id"])
+    Fake.said = [lambda t: say({"action": "remove", "ids": [copy], "keep": emma, "reason": "again", "year": "1"}, {"action": "remove", "ids": [emma], "keep": copy})]; Fake.asked.clear(); look()
+    x = next(x for x in view()["suggestions"] if x["state"] == "open" and x["kind"] == "remove"); keep = x["keep"]["id"]; gone = "Emma!/Emma!.epub" if keep == emma else "Emma copy/Emma.epub"
+    (kav / gone).rename(TMP / "elsewhere"); y = do(x); assert y["state"] == "failed" and "nothing was removed" in y["result"], y
+    (TMP / "elsewhere").rename(kav / gone)
+    # By hand on the Library page
+    assert bob("PUT", "/api/shelf/meta", {"ids": [ph], "meta": {"title": "x"}, "apps": True})[0] == 403
+    r = ok(me("PUT", "/api/shelf/meta", {"ids": [ph], "meta": {"title": "Hail Mary", "authors": ["Andy Weir"]}, "apps": True})); assert "Audiobookshelf" in r["said"] and Fake.abs_items["li_1"]["metadata"]["title"] == "Hail Mary", r
+    # A model that fails or babbles is an error, not a crash
+    Fake.model_down = True; look(); assert "500" in view()["run"]["error"], view()["run"]
+    Fake.model_down = False; Fake.said = [lambda t: "I would rather not."] * 9; Fake.asked.clear()
+    ok(me("PUT", f"/api/connections/{c['id']}", {"type": "openai", "name": "AI", "media": [], "settings": {"url": F, "model": "m", "batch": "5"}})); look(); assert "larger model" in view()["run"]["error"], view()["run"]
+    ok(me("DELETE", f"/api/connections/{c['id']}")); assert view()["assistant"] is None
+    shutil.rmtree(kav / "Emma copy"); shutil.rmtree(kav / "emma_final")
+    print("assistant ok")
+
+
+def folders(me, bob):
+    r = ok(me("GET", f"/api/folders?path={LIB}")); assert r["found"] and {"abs", "kav", "stu"} <= set(r["folders"]), r
+    r = ok(me("GET", f"/api/folders?path={LIB}/kavi")); assert not r["found"] and r["path"] == str(LIB), r
+    assert bob("GET", "/api/folders?path=/")[0] == 403 and me("GET", "/api/folders?path=etc")[0] == 400
+    print("folders ok")
+
+
+if __name__ == "__main__":
+    main()
+    print("all ok")

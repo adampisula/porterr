@@ -1,5 +1,6 @@
 import { For, Show, createEffect, createMemo, createResource, createSignal, on } from 'solid-js';
 import { A, useNavigate } from '@solidjs/router';
+import Broom from 'lucide-solid/icons/wand-sparkles';
 import Rotate from 'lucide-solid/icons/refresh-cw';
 import { type Media, type Meta, type Shelved, type ShelvedFull, act, admin, api, bytes, loadState, mediaName, mediaPlural, medias, plural, state, toast } from './api';
 import { Chooser } from './queue';
@@ -16,6 +17,7 @@ export function LibraryPage() {
   const [list] = createResource(() => state()?.shelf.version, () => api<Shelved[]>('GET', '/api/shelf'));
   const libraries = createMemo(() => state()?.connections.filter((c) => c.kind === 'library' && c.enabled) ?? []);
   const name = (id: number) => state()?.connections.find((c) => c.id === id)?.name ?? '';
+  const helper = () => admin() && state()?.connections.some((c) => c.kind === 'assistant' && c.enabled);
   const [q, setQ] = createSignal('');
   const [media, setMedia] = createSignal<Media | 'all'>('all');
   const [where, setWhere] = createSignal(0);
@@ -51,7 +53,7 @@ export function LibraryPage() {
   const count = () => titles().filter((t) => t.unclear).length;
   return (
     <Show when={state() && list.latest} fallback={<Skeleton />}>
-      <div class="line head"><h1>Library</h1><button class="link end" disabled={!!doing()} onClick={() => act(() => api('POST', '/api/shelf/read', {}))}><Rotate class="i" aria-hidden="true" />Read again</button></div>
+      <div class="line head"><h1>Library</h1><Show when={helper()}><A class="link end" href="/library/cleanup"><Broom class="i" aria-hidden="true" />Clean up</A></Show><button class="link" classList={{ end: !helper() }} disabled={!!doing()} onClick={() => act(() => api('POST', '/api/shelf/read', {}))}><Rotate class="i" aria-hidden="true" />Read again</button></div>
       <Show when={libraries().length} fallback={
         <section class="empty"><h2>No libraries yet</h2><p class="muted">Add Audiobookshelf, Kavita, Stump, Tandem or any folder. Porterr then shows what is in it.</p><Show when={admin()}><A class="btn btn-main" href="/connections?add=library">Add library</A></Show></section>}>
         <p class="muted lead" role="status">{plural(titles().length, 'title')} in {plural(libraries().length, 'library', 'libraries')}.{doing() && ` ${doing()}…`}</p>
@@ -101,7 +103,13 @@ function Details(p: { title: Title | null; close: () => void; send: (t: Title) =
   const [rows] = createResource(() => p.title, (t) => Promise.all(t.rows.map((r) => api<ShelvedFull>('GET', `/api/shelf/${r.id}`))));
   const [meta, setMeta] = createSignal<Meta | null>(null);
   const name = (id: number) => state()?.connections.find((c) => c.id === id)?.name;
-  const save = async () => { if (await act(() => api('PUT', '/api/shelf/meta', { ids: p.title!.rows.map((r) => r.id), meta: meta() }))) p.close(); };
+  const [apps, setApps] = createSignal(false);
+  createEffect(on(() => p.title, () => setApps(false)));
+  const save = async () => {
+    const r = await act(() => api<{ said?: string }>('PUT', '/api/shelf/meta', { ids: p.title!.rows.map((r) => r.id), meta: meta(), apps: apps() }));
+    if (r?.said) toast(r.said);
+    if (r) p.close();
+  };
   return (
     <Dialog open={!!p.title} onClose={p.close} title={p.title?.title ?? ''} lead={p.title?.unclear ? `Porterr isn’t sure which ${mediaName[p.title.media].toLowerCase()} this is.` : p.title?.author} onSubmit={save}
       actions={<><button type="button" class="btn" onClick={() => p.send(p.title!)}>Copy or move</button><button class="btn btn-main" disabled={!meta()?.title.trim()}>Save details</button></>}>
@@ -110,7 +118,8 @@ function Details(p: { title: Title | null; close: () => void; send: (t: Title) =
         return (
           <>
             <Chooser work={{ id: best.id, name: best.meta.title, candidates: best.candidates }} media={best.media} start={best.state === 'unsure' && best.candidates.length ? null : best.meta} onChange={setMeta} />
-            <p class="sub">Saving changes what Porterr calls it. To rename the files too, move it into the library it is in.</p>
+            <Show when={admin()}><div class="field"><label class="check"><input type="checkbox" checked={apps()} onChange={(e) => setApps(e.currentTarget.checked)} />Change it in the apps too</label><small>In Audiobookshelf and Tandem by their settings, elsewhere inside the EPUB file. For other files Porterr says what to do.</small></div></Show>
+            <p class="sub">{admin() ? 'Otherwise this only changes' : 'Saving changes'} what Porterr calls it. To rename the files, move it into the library it is in.</p>
             <For each={all()}>{(r) => (
               <div><b>{name(r.library_id)}</b>
                 <details><summary>{plural(r.files.length, 'file')}{r.size ? `, ${bytes(r.size)}` : ''}</summary><ul class="files"><For each={r.files}>{(f) => <li class="wrap">{r.folder ? `${r.folder}/${f.path}` : f.path.split('/').pop()}</li>}</For></ul></details>

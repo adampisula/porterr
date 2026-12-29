@@ -19,7 +19,7 @@ pub enum Media {
 
 pub const ALL: &[Media] = &[Media::Audiobook, Media::Book, Media::Comic];
 
-const AUDIO: &[&str] = &["m4b", "mp3", "m4a", "flac", "ogg", "opus", "aac", "wma", "mp4", "wav"];
+const AUDIO: &[&str] = &["m4b", "mp3", "m4a", "flac", "ogg", "oga", "opus", "aac", "wma", "mp4", "wav", "aiff", "aif", "mka", "mp2", "ape", "wv"];
 const BOOK: &[&str] = &["epub", "azw3", "kepub", "mobi", "azw", "fb2", "pdf", "djvu", "docx", "rtf", "lit", "txt"];
 const COMIC: &[&str] = &["cbz", "cbr", "cb7", "cbt", "epub", "pdf"];
 /// Travel along with an audiobook.
@@ -132,7 +132,8 @@ macro_rules! pattern {
         static $name: LazyLock<Regex> = LazyLock::new(|| re($re));
     };
 }
-pattern!(DISC, r"(?i)^(cd|dis[ck]|part|side)[\s_.-]*\d+$");
+pattern!(DISC, r"(?i)^(?:(?:cd|dis[ck]|part|side)[\s_.-]*\d+(?:\s*(?:of|/)\s*\d+)?|(?:cd|dis[ck])[\s_.-]*\d+(?:\s*of\s*\d+)?\s*[-–_:(\[].*)$");
+pattern!(DISC_AT_END, r"(?i)^(.*\w.*?)[\s_.,-]*[\s_.,(\[-](?:cd|dis[ck])[\s_.-]*\d+(?:\s*of\s*\d+)?[)\]]?$");
 pattern!(DIGITS, r"\d+");
 pattern!(BRACKETS, r"\[[^\]]*\]|\{[^}]*\}");
 pattern!(PARENS, r"\(([^)]*)\)");
@@ -145,9 +146,32 @@ pattern!(SERIES_NO, r"(?i)^(.*?)[\s,#]*(?:book|vol\.?|volume|#)?\s*(\d+(?:\.\d+)
 pattern!(LEADING, r"^\d{1,3}(?:\.\d+)?\s*[-._]\s+");
 pattern!(BY, r"(?i)^(.+?)\s+by\s+(.+)$");
 
+/// The folder of an audiobook: the one that holds its discs, or “Dune” for “Dune CD1” and “Dune CD2”.
+fn home(path: &str) -> String {
+    let mut d = folder(path);
+    while DISC.is_match(file_name(d)) {
+        d = folder(d);
+    }
+    match DISC_AT_END.captures(file_name(d)) {
+        Some(c) if folder(d).is_empty() => c[1].to_owned(),
+        Some(c) => format!("{}/{}", folder(d), &c[1]),
+        None => d.to_owned(),
+    }
+}
+
+/// A taste of the real thing, as many downloads have: “Sample/x.mp3”, “x-sample.mp3”.
+pub fn is_sample(path: &str) -> bool {
+    static END: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(^|[\s._(\[-])samples?[)\]]?$").unwrap());
+    let word = |s: &str| matches!(s.to_lowercase().as_str(), "sample" | "samples");
+    path.split('/').rev().skip(1).any(word) || END.is_match(stem(path))
+}
+
 /// Sorts the files of a download into the books they make up.
 pub fn works(torrent: &str, files: &[(String, u64)], media: Media) -> Vec<Work> {
-    let known: Vec<&(String, u64)> = files.iter().filter(|(p, _)| media.extensions().contains(&ext(p).as_str()) && !stem(p).starts_with("._")).collect();
+    let mut known: Vec<&(String, u64)> = files.iter().filter(|(p, _)| media.extensions().contains(&ext(p).as_str()) && !stem(p).starts_with("._")).collect();
+    if known.iter().any(|f| !is_sample(&f.0)) {
+        known.retain(|f| !is_sample(&f.0));
+    }
     let mut groups: BTreeMap<String, Work> = BTreeMap::new();
     let mut add = |key: String, name: &str, f: &(String, u64)| {
         groups.entry(key).or_insert_with(|| Work { name: name.to_owned(), files: vec![] }).files.push(WorkFile { path: f.0.clone(), size: f.1 });
@@ -155,10 +179,6 @@ pub fn works(torrent: &str, files: &[(String, u64)], media: Media) -> Vec<Work> 
     match media {
         Media::Audiobook => {
             // One folder is one audiobook, with its discs. Several m4b files with different names are several.
-            let home = |p: &str| {
-                let d = folder(p);
-                if DISC.is_match(file_name(d)) { folder(d).to_owned() } else { d.to_owned() }
-            };
             for f in &known {
                 let dir = home(&f.0);
                 let single = |p: &str| matches!(ext(p).as_str(), "m4b" | "m4a");
@@ -188,7 +208,12 @@ pub fn works(torrent: &str, files: &[(String, u64)], media: Media) -> Vec<Work> 
         for f in beside {
             let d = folder(&f.0);
             // Only when the folder holds a single audiobook, or it is unclear whose cover it is.
-            let mut owners: Vec<&mut Work> = out.iter_mut().filter(|w| folder(&w.files[0].path) == d || w.files.iter().any(|x| folder(folder(&x.path)) == d && DISC.is_match(file_name(folder(&x.path))))).collect();
+            let near = |x: &str| {
+                let at = home(x);
+                // Above discs that carry the title themselves, there is no folder for the audiobook alone.
+                at == d || at == home(&f.0) || folder(&at) == d && !folder(x).starts_with(&format!("{at}/")) && folder(x) != at
+            };
+            let mut owners: Vec<&mut Work> = out.iter_mut().filter(|w| near(&w.files[0].path)).collect();
             if let [w] = owners.as_mut_slice() {
                 w.files.push(WorkFile { path: f.0.clone(), size: f.1 });
             }
@@ -213,11 +238,9 @@ pub fn shelve(files: &[(String, u64)], media: &[Media]) -> Vec<Shelved> {
     if media.contains(&Media::Audiobook) {
         let mut homes: BTreeMap<String, Vec<(String, u64)>> = BTreeMap::new();
         for f in files {
-            let d = folder(&f.0);
-            let home = if DISC.is_match(file_name(d)) { folder(d) } else { d };
+            let home = home(&f.0);
             // Files right in the library's own folder have nothing to do with each other.
-            let home = if home.is_empty() { &f.0 } else { home };
-            homes.entry(home.to_owned()).or_default().push(f.clone());
+            homes.entry(if home.is_empty() { f.0.clone() } else { home }).or_default().push(f.clone());
         }
         for (home, group) in homes.iter().filter(|(_, g)| g.iter().any(|f| known(AUDIO, &f.0))) {
             let found = works(file_name(home), group, Media::Audiobook);
@@ -284,7 +307,15 @@ pub fn guess(work: &Work, media: Media) -> Meta {
 
 /// Which disc folders a file sits in, below the folder of its audiobook.
 pub fn disc(path: &str) -> Option<&str> {
-    Some(file_name(folder(path))).filter(|d| DISC.is_match(d))
+    let (all, mut d) = (folder(path), folder(path));
+    while DISC.is_match(file_name(d)) {
+        d = folder(d);
+    }
+    let above = if DISC_AT_END.is_match(file_name(d)) { folder(d) } else { d };
+    Some(all[above.len()..].trim_start_matches('/')).filter(|d| !d.is_empty())
+}
+pub fn is_audio(path: &str) -> bool {
+    AUDIO.contains(&ext(path).as_str())
 }
 
 /// Lower case letters and digits only, without accents, for comparing names.
@@ -374,7 +405,7 @@ fn from_zip(path: &Path, pick: impl Fn(&str) -> bool) -> Option<String> {
     Some(String::from_utf8_lossy(&out).trim_start_matches('\u{feff}').to_owned())
 }
 
-fn parse_xml(s: &str) -> Option<roxmltree::Document<'_>> {
+pub fn parse_xml(s: &str) -> Option<roxmltree::Document<'_>> {
     roxmltree::Document::parse_with_options(s, roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() }).ok()
 }
 
@@ -382,7 +413,7 @@ fn year_of(s: &str) -> String {
     s.get(..4).filter(|y| YEAR.is_match(y)).unwrap_or_default().to_owned()
 }
 
-fn epub(path: &Path) -> Option<Meta> {
+pub fn epub(path: &Path) -> Option<Meta> {
     let container = from_zip(path, |n| n == "META-INF/container.xml")?;
     let opf = parse_xml(&container)?.descendants().find(|n| n.has_tag_name_local("rootfile"))?.attribute("full-path")?.to_owned();
     let text = from_zip(path, |n| n == opf)?;
@@ -428,6 +459,19 @@ fn comic_info(path: &Path) -> Option<Meta> {
     let get = |tag: &str| doc.descendants().find(|n| n.has_tag_name_local(tag)).and_then(|n| n.text()).unwrap_or_default().trim().to_owned();
     let title = Some(get("Series")).filter(|s| !s.is_empty()).or(Some(get("Title")).filter(|s| !s.is_empty()))?;
     Some(Meta { title, authors: get("Writer").split(',').map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect(), year: year_of(&get("Year")), language: get("LanguageISO"), ..Meta::default() })
+}
+
+/// How long an audio file is, its album, and its place by disc and track.
+pub struct Sound {
+    pub seconds: u64,
+    pub album: String,
+    pub place: Option<(u32, u32)>,
+}
+pub fn sound(path: &Path) -> Option<Sound> {
+    use lofty::prelude::*;
+    let file = lofty::read_from_path(path).ok()?;
+    let tag = file.primary_tag().or(file.first_tag());
+    Some(Sound { seconds: file.properties().duration().as_secs(), album: tag.and_then(|t| t.album()).map(|a| a.trim().to_owned()).unwrap_or_default(), place: tag.and_then(|t| Some((t.disk().unwrap_or(0), t.track()?))) })
 }
 
 fn audio(path: &Path) -> Option<Meta> {
@@ -498,10 +542,25 @@ mod tests {
         assert_eq!(c("Saga_#001"), ("Saga".into(), "".into(), "1".into()));
     }
     #[test]
+    fn leaves_samples_out() {
+        let files = |l: &[&str]| l.iter().map(|p| (p.to_string(), 1)).collect::<Vec<_>>();
+        let w = works("x", &files(&["Dune/CD1/01.mp3", "Dune/Sample/01.mp3", "Dune/dune-sample.mp3"]), Media::Audiobook);
+        assert_eq!(w.iter().map(|w| w.files.len()).collect::<Vec<_>>(), [1]);
+        assert_eq!(works("x", &files(&["Sample/a.mp3"]), Media::Audiobook).len(), 1, "better than nothing");
+        assert_eq!(works("x", &files(&["Sample Size.epub", "Dune.epub"]), Media::Book).len(), 2);
+    }
+    #[test]
     fn groups_files() {
         let names = |t, f: &[&str], m| works(t, &files(f), m).into_iter().map(|w| (w.name, w.files.len())).collect::<Vec<_>>();
         assert_eq!(names("x", &["x/CD1/01.mp3", "x/CD2/01.mp3", "x/cover.jpg", "x/info.nfo"], Media::Audiobook), [("x".into(), 3)]);
         assert_eq!(names("h", &["h/01 - Hyperion/a1.mp3", "h/01 - Hyperion/a2.mp3", "h/02 - Fall/b1.mp3"], Media::Audiobook), [("01 - Hyperion".into(), 2), ("02 - Fall".into(), 1)]);
+        // Discs under many names, also within each other.
+        assert_eq!(names("d", &["d/CD 01 - Arrakis/1.mp3", "d/CD 02 - Muad'Dib/1.mp3", "d/art/x.jpg"], Media::Audiobook), [("d".into(), 2)]);
+        assert_eq!(names("d", &["d/Disc 1 of 2/1.mp3", "d/Disc 2 of 2/1.mp3"], Media::Audiobook), [("d".into(), 2)]);
+        assert_eq!(names("d", &["d/Dune CD1/1.mp3", "d/Dune CD2/1.mp3", "d/cover.jpg"], Media::Audiobook), [("Dune".into(), 3)]);
+        assert_eq!(names("d", &["d/Dune (Disc 1)/1.mp3", "d/Dune (Disc 2)/1.mp3", "d/Emma (Disc 1)/1.mp3", "d/cover.jpg"], Media::Audiobook), [("Dune".into(), 2), ("Emma".into(), 1)]);
+        assert_eq!(names("d", &["d/Part 1/CD1/1.mp3", "d/Part 1/CD2/1.mp3", "d/Part 2/CD1/1.mp3"], Media::Audiobook), [("d".into(), 3)]);
+        assert_eq!((disc("d/Part 1/CD2/1.mp3"), disc("d/Dune CD1/1.mp3"), disc("d/1.mp3"), disc("CD1/1.mp3")), (Some("Part 1/CD2"), Some("Dune CD1"), None, Some("CD1")));
         assert_eq!(names("d", &["d/Dune.m4b", "d/Dune Messiah.m4b"], Media::Audiobook).len(), 2);
         assert_eq!(names("d", &["d/Dune part 1.m4b", "d/Dune part 2.m4b"], Media::Audiobook), [("d".into(), 2)]);
         assert_eq!(names("d", &["d/Dune.epub", "d/Dune.mobi", "d/Emma.epub", "d/x.nfo"], Media::Book).len(), 2);

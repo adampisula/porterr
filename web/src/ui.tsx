@@ -14,7 +14,7 @@ export const MediaIcon = (p: { media: Media; label?: boolean }) => (
   </Switch>
 );
 
-const words: Record<Delivery['state'], string> = { waiting: 'waiting', copying: 'copying', done: 'there', failed: 'failed' };
+const words: Record<Delivery['state'], string> = { waiting: 'waiting', asking: 'asks you', copying: 'copying', done: 'there', failed: 'failed' };
 export function Stubs(p: { deliveries: Delivery[] }) {
   return (
     <ul class="stubs" aria-label="Libraries">

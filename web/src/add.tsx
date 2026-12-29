@@ -1,13 +1,15 @@
 import { For, Show, createSignal, onCleanup, onMount } from 'solid-js';
 import { createStore } from 'solid-js/store';
 import FilePlus from 'lucide-solid/icons/file-plus';
-import { type Inspected, type Media, api, bytes, loadState, mediaName, medias, plural, state, toast } from './api';
+import { type Inspected, type Media, api, bytes, loadState, mediaName, mediaPlural, medias, plural, state, toast } from './api';
 import { Dialog, Seg } from './ui';
 
 /** Where a torrent comes from: a file, a link, or the n-th thing that was shared. */
 type From = { file?: File; magnet?: string; share?: string; pick?: number };
 type Row = Inspected & { from: From; media: Media | null; skip: number[] };
 
+/** What the person says all of them are. Nothing means that Porterr tells from the files. */
+const [kind, setKind] = createSignal<Media | null>(null);
 const [open, setOpen] = createSignal(false);
 const [rows, setRows] = createStore<Row[]>([]);
 const [error, setError] = createSignal('');
@@ -30,13 +32,13 @@ async function take(from: From[]) {
       if (rows.some((r) => r.name === info.name && r.size === info.size)) continue;
       // With a single type in use there is nothing to ask.
       const used = medias.filter((m) => libraries(m).length);
-      setRows(rows.length, { ...info, from: f, media: info.media ?? (used.length === 1 ? used[0] : null), skip: state()?.connections.filter((c) => !c.receives).map((c) => c.id) ?? [] });
+      setRows(rows.length, { ...info, from: f, media: kind() ?? info.media ?? (used.length === 1 ? used[0] : null), skip: state()?.connections.filter((c) => !c.receives).map((c) => c.id) ?? [] });
     } catch (e) { setError((e as Error).message); }
   }
 }
 
 export function openAdd(from: From[] = []) {
-  if (!open()) { setRows([]); setError(''); }
+  if (!open()) { setRows([]); setError(''); setKind(null); }
   setOpen(true);
   if (from.length) void take(from);
 }
@@ -69,6 +71,8 @@ export function AddTorrents() {
 
   const good = () => rows.filter((r) => !r.error && !r.known);
   const ready = () => good().length > 0 && good().every((r) => r.media && libraries(r.media).some((l) => !r.skip.includes(l.id)));
+  const same = () => (rows.every((r) => r.media === rows[0]?.media) ? rows[0]?.media ?? null : null);
+  const say = (m: Media | 'any') => { const media = m === 'any' ? null : m; setKind(media); if (media) setRows({}, 'media', media); };
   const submit = async () => {
     if (!ready() || busy()) return;
     setBusy(true);
@@ -93,6 +97,12 @@ export function AddTorrents() {
       <Show when={over()}><div class="drop" aria-hidden="true"><p>Drop to add</p></div></Show>
       <Dialog open={open()} onClose={() => setOpen(false)} title={rows.length ? `Add ${plural(rows.length, 'torrent')}` : 'Add a torrent'} onSubmit={submit}
         actions={<><button type="button" class="btn" onClick={() => setOpen(false)}>Cancel</button><button class="btn btn-main" disabled={!ready() || busy()}>{busy() ? 'Adding' : good().length > 1 ? `Add ${good().length}` : 'Add'}</button></>}>
+        <Show when={rows.length !== 1}>
+          <div class="field"><span>{rows.length ? 'All of them are' : 'What is it?'}</span>
+            <Seg label="What it is" value={rows.length ? same() : kind() ?? 'any'} options={[...(rows.length ? [] : [{ value: 'any' as const, label: 'Not sure' }]), ...medias.map((m) => ({ value: m, label: rows.length ? mediaPlural[m] : mediaName[m] }))]} onChange={say} />
+            <Show when={!rows.length && !kind()}><small>Porterr then tells from the files, and you can still change it</small></Show>
+          </div>
+        </Show>
         <ul class="adding">
           <For each={rows}>{(r, n) => (
             <li>
