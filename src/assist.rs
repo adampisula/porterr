@@ -84,6 +84,8 @@ struct Change {
     keep: i64,
     /// correct: the series comes from the model, and no lookup knows it.
     guess: bool,
+    /// remove, when a person did it: the title and the library, for when they are gone.
+    name: String,
 }
 
 const SYSTEM: &str = "You help someone keep their libraries of audiobooks, books and comics tidy. \
@@ -526,7 +528,7 @@ pub fn view(app: &App) -> Result<Value> {
     let conns: HashMap<i64, Conn> = app.db.conns()?.into_iter().map(|c| (c.id, c)).collect();
     let title = |r: &ShelfRow| json!({ "id": r.id, "media": r.media, "title": r.current().title, "author": r.current().authors.join(", "), "series": format!("{} {}", r.current().series, r.current().number).trim(), "cover": r.meta.cover, "year": r.current().year, "unseen": r.unseen, "library": conns.get(&r.library_id).map(|c| &c.name), "label": conns.get(&r.library_id).map(|c| &c.label), "files": r.files.len(), "size": r.size, "path": r.files.first().map(|f| &f.path).filter(|_| conns.get(&r.library_id).is_some_and(|c| c.type_id != "tandem")) });
     let mut out = vec![];
-    for s in suggestions(app, "kind != 'manual' AND state != 'dismissed' ORDER BY done_at DESC, id")? {
+    for s in suggestions(app, "kind != 'manual' AND state != 'dismissed' AND NOT (kind = 'remove' AND state = 'done' AND undo IS NULL AND why = '') ORDER BY done_at DESC, id")? {
         let mine: Vec<&ShelfRow> = s.ids.iter().filter_map(|id| rows.get(id)).collect();
         // Something else has dealt with it.
         if s.state == "open" && (mine.len() < s.ids.len() || s.change.keep != 0 && !rows.contains_key(&s.change.keep)) {
@@ -553,7 +555,7 @@ pub fn view(app: &App) -> Result<Value> {
         };
         out.push(json!({
             "id": s.id, "kind": s.kind, "why": s.why, "state": s.state, "result": s.result, "undo": s.undo.is_some(), "titles": mine.iter().map(|r| title(r)).collect::<Vec<_>>(),
-            "meta": s.change.meta, "checked": s.change.checked, "guess": s.change.guess, "to": conns.get(&s.change.to).map(|c| json!({ "label": c.label, "library": c.name })), "keep": rows.get(&s.change.keep).map(title), "how": how, "paths": paths,
+            "meta": s.change.meta, "checked": s.change.checked, "guess": s.change.guess, "name": s.change.name, "to": conns.get(&s.change.to).map(|c| json!({ "label": c.label, "library": c.name })), "keep": rows.get(&s.change.keep).map(title), "how": how, "paths": paths,
         }));
     }
     let who = app.db.active(Kind::Assistant, None)?.into_iter().next().map(|c| json!({ "name": c.name, "type": c.type_id, "url": c.settings.get("url"), "model": c.settings.get("model") }));
@@ -680,6 +682,44 @@ pub async fn correct(app: &Arc<App>, id: i64) -> Result<String> {
     }
     said.extend(hand);
     Ok(said.join(" "))
+}
+
+/// Deletes one title from its library because a person says so. Returns whether it can be brought back.
+pub async fn delete(app: &Arc<App>, id: i64) -> Result<bool> {
+    let _turn = app.assist.turn.lock().await;
+    let row = at_rest(app, &[id])?.pop().context("It is no longer in the library.")?;
+    let library = app.library(row.library_id)?;
+    let done = set_aside(app, &*library, row.library_id, row.id, &work(&row), &row.meta.title, "Deleted").await?;
+    app.db.lock().execute("UPDATE shelf SET gone_at = ?2 WHERE id = ?1", params![row.id, crate::now()])?;
+    info!("deleted “{}”", row.meta.title);
+    Ok(done)
+}
+/// Puts the originals of a move aside, whose copy is out of Porterr's sight.
+pub async fn put_aside(app: &Arc<App>, library: &dyn crate::conn::Library, item: &crate::db::Item, part: &Work, title: &str, to: &str) -> Result<()> {
+    let _turn = app.assist.turn.lock().await;
+    set_aside(app, library, item.from_library.context("no library")?, item.shelf_id.unwrap_or(0), part, title, &format!("Moved to {to}")).await.map(|_| ())
+}
+async fn set_aside(app: &Arc<App>, library: &dyn crate::conn::Library, at: i64, shelf: i64, part: &Work, title: &str, what: &str) -> Result<bool> {
+    let from = app.db.conn(at)?.map_or(String::new(), |c| c.name);
+    let change = Change { name: format!("{title} ({from})"), ..Change::default() };
+    // Noted first, since its number names the place where the files wait.
+    let id = {
+        let c = app.db.lock();
+        c.execute("INSERT INTO suggestions (kind, ids, data, why, mark, state, created_at) VALUES ('remove', ?1, ?2, '', '', 'doing', ?3)", params![db::text(&[shelf]), db::text(&change), crate::now()])?;
+        c.last_insert_rowid()
+    };
+    let done = match library.discard(part, &format!("s{id}r{shelf}")).await {
+        Ok(done) => done,
+        Err(e) => {
+            app.db.lock().execute("DELETE FROM suggestions WHERE id = ?1", [id])?;
+            return Err(e);
+        }
+    };
+    let back = done.is_some();
+    let undo = done.map(|d| json!({ "metas": [], "apps": [[shelf, at, d]] }).to_string());
+    app.db.lock().execute("UPDATE suggestions SET state = 'done', result = ?2, undo = ?3, done_at = ?4 WHERE id = ?1", params![id, format!("{what}. It can be brought back for {KEPT_DAYS} days."), undo, crate::now()])?;
+    app.assist_changed();
+    Ok(back)
 }
 
 async fn remove(app: &Arc<App>, s: &Row) -> Result<String> {

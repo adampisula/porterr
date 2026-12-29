@@ -1,7 +1,7 @@
 //! Follows downloads and carries them on: find out what they are, ask when unsure, deliver.
 
 use crate::api::App;
-use crate::conn::{Client, Delivery, Event, Kind, Library, Message, Open, Query, Remote};
+use crate::conn::{Client, Delivery, Event, Kind, Library, Message, Open, Query, Remote, Took};
 use crate::db::{self, Item, WorkRow};
 use crate::matcher::{self, Candidate};
 use crate::media::{self, Media, Meta, Work};
@@ -100,10 +100,18 @@ pub async fn run(app: Arc<App>) {
     for i in app.db.items("state IN ('checking', 'delivering')", &[]).unwrap_or_default() {
         app.start(i.id);
     }
+    let mut last_look = tokio::time::Instant::now();
     let mut last_check = tokio::time::Instant::now() - Duration::from_secs(3600);
     loop {
         if let Err(e) = follow(&app).await {
             warn!("following downloads: {e:#}");
+        }
+        if last_look.elapsed() > Duration::from_secs(if cfg!(debug_assertions) { 1 } else { 30 }) {
+            last_look = tokio::time::Instant::now();
+            // Moves that wait for an app to finish with its copy.
+            for i in app.db.items("state = 'delivering' AND moves", &[]).unwrap_or_default() {
+                app.start(i.id);
+            }
         }
         if last_check.elapsed() > Duration::from_secs(900) {
             last_check = tokio::time::Instant::now();
@@ -342,6 +350,22 @@ async fn deliver(app: &Arc<App>, item: &Item, works: &[WorkRow]) -> Result<()> {
     } else {
         let mut note = None;
         if item.moves {
+            // Tandem looks at a recording for a while, and may turn it down in the end.
+            for d in &all {
+                let library = app.library(d.library_id)?;
+                for pick in d.picks.values().flatten() {
+                    match library.took(pick).await {
+                        Ok(Took::Yes) => {}
+                        Ok(Took::No(why)) => bail!("{} couldn’t use the recording, so the originals are still there. It says: {why} Settle it in {} and try again, or remove this from Porterr and start over.", d.name, d.name),
+                        // Asked again after a while, without keeping others from their turn.
+                        Ok(Took::NotYet) => return Ok(()),
+                        Err(e) => {
+                            warn!("item {}: {e:#}", item.id);
+                            return Ok(());
+                        }
+                    }
+                }
+            }
             note = crate::shelf::clear(app, &item, &root, &works).await.context("Every copy arrived, but the originals are still there")?;
         }
         if item.from_library.is_some() {

@@ -185,6 +185,14 @@ pub struct Delivery<'a> {
     pub progress: Progress,
 }
 
+/// What became of something that an app has to work on first.
+pub enum Took {
+    Yes,
+    NotYet,
+    /// With the reason the app gives.
+    No(String),
+}
+
 #[async_trait]
 pub trait Library: Send + Sync {
     async fn test(&self) -> Result<String>;
@@ -215,15 +223,14 @@ pub trait Library: Send + Sync {
     fn asks(&self, _: Media) -> bool {
         false
     }
+    /// Whether the app is done with what a person picked for it, which it may work on for hours.
+    async fn took(&self, _: &Pick) -> Result<Took> {
+        Ok(Took::Yes)
+    }
     /// What a work can belong to.
     async fn homes(&self) -> Result<Vec<Home>> {
         Ok(vec![])
     }
-    /// Whether the copy it makes can stand in for the original.
-    fn keeps(&self, _: Media) -> bool {
-        true
-    }
-
     /// How `correct` changes what the app shows. The error says what to do by hand instead.
     fn corrects(&self, work: &Work, media: Media) -> Result<String>;
     /// Changes what the app shows for a listed work. Returns what `undo` needs. `mark` names this change.

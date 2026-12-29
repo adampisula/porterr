@@ -91,8 +91,14 @@ Select titles and choose **Copy or move**. You see the exact paths before anythi
   covers and `metadata.opf`. Porterr lists them.
 - Moving a title into the library it is in renames its files to that library's layout.
 
-Audiobookshelf lists moved books as missing until you remove them there. Moving a book out of Tandem also deletes
-the audio and reading positions it has for it.
+With its address and key, Audiobookshelf also forgets the entry of what was moved, and with it how far you listened.
+Moving a book out of Tandem also deletes the audio and reading positions it has for it.
+
+**Delete** removes titles from the libraries you tick. Only admins can.
+
+- From a folder, the files are put aside for 30 days. **Clean up** lists them under Done, where Undo brings them back.
+- From Tandem they are gone for good, so Porterr asks twice. An e-book takes its audio along. A recording goes alone, and
+  the e-book stays.
 
 ### Between Tandem and Audiobookshelf
 
@@ -103,8 +109,12 @@ Each connection only offers the types that are ticked in it, so tick both Books 
 | E-book | Copied as an EPUB | Uploaded |
 | Audiobook | Tandem makes one M4B with chapters of its recording, which takes a few minutes | Porterr asks which e-book it belongs to |
 
-Recordings can be copied out of Tandem 0.11 and newer, and only copied, since the M4B is a new file. An older Tandem
-hands out its e-books only for a user name and password, which you can add to its connection.
+Both ways work as a copy or a move. Recordings leave Tandem from version 0.11 on, and an older one hands out its e-books
+only for a user name and password, which you can add to its connection.
+
+Moving a recording into Tandem waits until Tandem has matched it with the e-book, which can take hours. If Tandem turns it
+down, the originals stay where they are. If it worked, they are put aside for 30 days like deleted files, since Porterr can't
+compare what Tandem made of them. Moving one out leaves you the M4B, and deletes the recording in Tandem but not the e-book.
 
 ## Cleaning up
 
@@ -134,7 +144,7 @@ with a certificate the phone trusts.
 ## From scripts
 
 Create a token under Settings. Tokens can add torrents, answer questions and copy between libraries, but can't
-move, or change connections, users or tokens.
+move, delete, or change connections, users or tokens.
 
 ```bash
 curl -H "Authorization: Bearer $PORTERR_TOKEN" -F file=@book.torrent -F media=book https://porterr.example/api/items

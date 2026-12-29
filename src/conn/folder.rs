@@ -177,6 +177,23 @@ impl Folder {
         anyhow::bail!("Audiobookshelf doesn’t list these files. They are in its folder, and Porterr has asked it to scan. Look at the library there, then try again.")
     }
 
+    /// What Audiobookshelf lists for files that are about to go. Found first, since a scan might get in between.
+    async fn entry(&self, work: &Work) -> Option<(String, PathBuf)> {
+        if !self.by_api() {
+            return None;
+        }
+        abs_find(&self.abs_items().await.ok()?, work).map(|i| (i.id.clone(), self.folder.join(&i.at)))
+    }
+    /// Takes that out of Audiobookshelf, which would go on listing it as missing. Not when files of it are left.
+    async fn drop_entry(&self, entry: Option<(String, PathBuf)>) -> Result<bool> {
+        let Some((id, at)) = entry else { return Ok(false) };
+        if at.is_file() || deliver::walk(&at, &[]).is_ok_and(|left| !left.is_empty()) {
+            return Ok(false);
+        }
+        send("Audiobookshelf", self.abs(reqwest::Method::DELETE, &format!("items/{id}"))).await?;
+        Ok(true)
+    }
+
     /// Puts files aside, under names that no app reads. Returns their paths.
     fn put_aside(&self, files: &[String], mark: &str) -> Result<()> {
         let bin = self.bin(mark)?;
@@ -279,9 +296,14 @@ impl Library for Folder {
         ensure!(self.folder.is_dir(), "The folder {} does not exist, or Porterr can’t see it.", self.folder.display());
         Ok(self.folder.clone())
     }
-    async fn remove(&self, _: &Work, files: &[String]) -> Result<()> {
+    async fn remove(&self, work: &Work, files: &[String]) -> Result<()> {
+        let entry = if files.is_empty() { None } else { self.entry(work).await };
         let (folder, files) = (self.folder.clone(), files.to_owned());
-        tokio::task::spawn_blocking(move || deliver::clear(&folder, &files)).await?
+        tokio::task::spawn_blocking(move || deliver::clear(&folder, &files)).await??;
+        if let Err(e) = self.drop_entry(entry).await {
+            tracing::warn!("{e:#}");
+        }
+        Ok(())
     }
 
     fn corrects(&self, work: &Work, media: Media) -> Result<String> {
@@ -354,19 +376,23 @@ impl Library for Folder {
         Ok(json!({ "mark": mark, "written": done }))
     }
     async fn discard(&self, work: &Work, mark: &str) -> Result<Option<Value>> {
-        // Its entry goes too. Found first, since a scan might get in between.
-        let entry = if self.by_api() { self.abs_items().await.ok().and_then(|all| abs_find(&all, work).map(|i| i.id.clone())) } else { None };
+        let entry = self.entry(work).await;
         let mut files: Vec<String> = work.files.iter().map(|f| f.path.clone()).collect();
         self.put_aside(&files, mark)?;
-        // Covers and notes that only made sense beside it
+        // Covers and notes that only made sense beside it. What went before can be undone, so an error here must not hide that.
         let left = deliver::leftovers(&self.folder, &files);
-        self.put_aside(&left, mark)?;
-        files.extend(left);
-        deliver::clear(&self.folder, &files)?;
+        match self.put_aside(&left, mark) {
+            Ok(()) => files.extend(left),
+            Err(e) => tracing::warn!("{e:#}"),
+        }
+        if let Err(e) = deliver::clear(&self.folder, &files) {
+            tracing::warn!("{e:#}");
+        }
         let paths: Vec<String> = files.iter().map(|f| self.folder.join(f).display().to_string()).collect();
-        let told = match entry {
-            Some(id) => send("Audiobookshelf", self.abs(reqwest::Method::DELETE, &format!("items/{id}"))).await.map(|_| ()),
-            None => self.after(&paths).await,
+        let told = match self.drop_entry(entry).await {
+            Ok(true) => Ok(()),
+            Ok(false) => self.after(&paths).await,
+            Err(e) => Err(e),
         };
         if let Err(e) = told {
             tracing::warn!("{e:#}");

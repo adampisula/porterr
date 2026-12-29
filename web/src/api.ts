@@ -157,7 +157,7 @@ export function status(i: Item): string {
     case 'downloading': return i.error ?? (i.eta ? `${percent(i.progress)}, ${left(i.eta)}` : i.progress > 0 ? `${percent(i.progress)}, waiting for peers` : 'Waiting to start');
     case 'checking': return i.works.some((w) => w.state === 'set') ? 'Waiting for its turn' : 'Working out what it is';
     case 'review': return i.running ? 'Working on it' : 'Needs an answer';
-    case 'delivering': { const d = i.deliveries.find((d) => d.state === 'copying'); return d ? `Copying to ${d.name}` : i.moves ? 'Comparing the copies' : 'Copying'; }
+    case 'delivering': { const d = i.deliveries.find((d) => d.state === 'copying'); const slow = i.moves && i.media === 'audiobook' && i.deliveries.find((d) => d.state === 'done' && state()?.connections.some((c) => c.id === d.library_id && c.type === 'tandem')); return d ? `Copying to ${d.name}` : slow ? `Waiting for ${slow.name} to finish with it` : i.moves ? 'Comparing the copies' : 'Copying'; }
     case 'done': return i.works.length && i.works.every((w) => w.state === 'skipped') ? 'Left out' : i.done_at ? ago(i.done_at) : 'Delivered';
     case 'gone': return i.error ?? 'No longer in the download client';
     case 'failed': return i.error ?? i.deliveries.find((d) => d.state === 'failed')?.error ?? 'Failed';

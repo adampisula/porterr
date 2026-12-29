@@ -129,6 +129,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/shelf/meta", put(name_shelved))
         .route("/api/shelf/plan", post(plan_shelf))
         .route("/api/shelf/send", post(send_shelf))
+        .route("/api/shelf/delete", post(delete_shelved))
         .route("/api/assist", get(assist).post(assist_start).delete(assist_stop))
         .route("/api/assist/{id}", post(assist_do).delete(assist_dismiss))
         .route("/api/assist/{id}/undo", post(assist_undo))
@@ -518,6 +519,38 @@ async fn send_shelf(State(app): State<Arc<App>>, user: User, Json(o): Json<crate
         return Err(Error::new(StatusCode::FORBIDDEN, "Moving deletes the originals, so only an admin can do it. You can copy instead."));
     }
     Ok(Json(crate::shelf::send(&app, &o, &user.who())?))
+}
+
+#[derive(Deserialize)]
+struct Those {
+    ids: Vec<i64>,
+}
+/// Deletes titles from the libraries they are in. Those from a folder can be brought back for a while.
+async fn delete_shelved(State(app): State<Arc<App>>, user: User, Json(b): Json<Those>) -> Api<Json<Value>> {
+    if !user.admin || user.token.is_some() {
+        return Err(Error::new(StatusCode::FORBIDDEN, "Only an admin can delete things from the libraries."));
+    }
+    let mut rows = app.db.shelf("1", &[])?;
+    // A recording before the e-book it belongs to, which would take it along.
+    rows.sort_by_key(|r| r.media != Media::Audiobook);
+    // Goes on when the page is closed in the middle of it.
+    let work = tokio::spawn(async move {
+        let (mut gone, mut back, mut left, mut places) = (0, 0, vec![], vec![]);
+        for r in rows.into_iter().filter(|r| b.ids.contains(&r.id)) {
+            match crate::assist::delete(&app, r.id).await {
+                Ok(can) => {
+                    gone += 1;
+                    back += i64::from(can);
+                    places.push(r.library_id);
+                }
+                Err(e) => left.push(json!({ "title": r.meta.title, "why": format!("{e:#}") })),
+            }
+        }
+        app.shelf_changed();
+        app.read_again(places);
+        json!({ "deleted": gone, "back": back, "left": left })
+    });
+    Ok(Json(work.await.map_err(anyhow::Error::from)?))
 }
 
 // ---- the assistant ----

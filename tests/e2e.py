@@ -115,11 +115,16 @@ class Fake(BaseHTTPRequestHandler):
             if self.command == "DELETE": del c.abs_items[i]; return self.answer(200)
             if self.command == "PATCH": c.abs_items[i]["metadata"].update(json.loads(body)["metadata"])
             return self.answer(200, {"id": i, "media": {"metadata": c.abs_items[i]["metadata"]}})
+        if (m := re.fullmatch(r"/api/v1/admin/audiobooks/(imp_\w+)", p)) and self.command == "DELETE":
+            for b, mine in list(c.imports.items()):
+                if left := [i for i in mine if i["id"] != m[1]]: c.imports[b] = left
+                elif mine: del c.imports[b]; c.exports.pop(b, None); return self.answer(204)
+            return self.answer(404)
         if m := re.fullmatch(r"/api/v1/admin/books/(\w+)/audiobook", p):
             mine = c.imports.setdefault(m[1], [])
             if self.command == "POST":
                 got = [f.decode() for f in re.findall(rb'filename="([^"]*)"', body)]
-                mine.append({"state": "queued", "profile_id": "p_ab", "files": got[:1] if c.lose else got})
+                mine.append({"id": f"imp_{m[1]}_{len(mine)}", "state": "queued", "profile_id": "p_ab", "files": got[:1] if c.lose else got})
                 return self.answer(202, mine[-1])
             return self.answer(200, {"imports": mine})
         if p == "/api/libraries": return self.answer(200, {"libraries": [{"id": "l1", "name": "Audiobooks"}, {"id": "l2", "name": "Podcasts"}]})
@@ -486,11 +491,11 @@ def recordings(F, me, bob, get, state, add, a, n):
     assert any("3" in x and "missing" in x for x in ok(me("GET", url))["recording"]["doubts"]), ok(me("GET", url))
     many = len(sent()); ok(me("PUT", url, {"home": None})); state(i, "done"); assert len(sent()) == many
     ok(me("PUT", f"/api/connections/{a['id']}", {"type": "audiobookshelf", "name": "Audiobookshelf", "media": ["audiobook"], "enabled": True, "settings": {"folder": str(LIB / "abs"), "url": F, "key": "", "library": "audiobooks"}}))
-    exchange(F, me, get, state, a, n)
+    exchange(F, me, bob, get, state, a, n)
     print("recordings for e-books ok")
 
 
-def exchange(F, me, get, state, a, n):
+def exchange(F, me, bob, get, state, a, n):
     """Between Tandem and Audiobookshelf, in both directions."""
     shelf = lambda: ok(me("GET", "/api/shelf"))
     def settled():
@@ -506,8 +511,7 @@ def exchange(F, me, get, state, a, n):
     Fake.api = "1.11.0"; (rec,) = find("Dune", n["id"], "audiobook")
     # The recording as one file, by a person and not a computer
     state(i := send(rec, a["id"]), "done"); assert (LIB / "abs/Frank Herbert/Dune/Dune.m4b").read_bytes() == b"one m4b" and Fake.exports["b_dune"]["profile_id"] == "p_ab", get(i)
-    # It never leaves Tandem for good, and has no details of its own
-    left = ok(me("POST", "/api/shelf/send", {"ids": [rec], "to": [a["id"]], "moves": True})); assert not left["started"] and "Copy it instead" in left["left"][0]["why"], left
+    # It has no details of its own
     said = ok(me("PUT", "/api/shelf/meta", {"ids": [rec], "meta": {"title": "Dune", "authors": ["Frank Herbert"]}, "apps": True})); assert "e-book" in said["said"] and "b_dune" in Fake.books, said
     # E-books, when Audiobookshelf is set up to take them
     abs_ = {"type": "audiobookshelf", "name": "Audiobookshelf", "settings": {"folder": str(LIB / "abs"), "url": F, "key": "", "library": "audiobooks"}}
@@ -523,6 +527,7 @@ def exchange(F, me, get, state, a, n):
     it = state(i := send(lamp, n["id"]), "review"); d, w = it["deliveries"][0], it["works"][0]; url = f"/api/deliveries/{d['id']}/homes/{w['id']}"
     q = ok(me("GET", url)); assert q["homes"][0]["title"] == "Lamp", q
     ok(me("PUT", url, {"home": "b_lamp", "files": [x["path"] for x in q["recording"]["parts"] if x["on"]]})); state(i, "done"); assert Fake.imports["b_lamp"][0]["files"] == ["Lamp.wav"]
+    moving(F, me, bob, get, state, a, n, lamp, find, send, settled)
     # What Audiobookshelf hasn't scanned is said to be so, and a scan settles it
     for p in (LIB / "abs/Andy Weir").rglob("*.mp3"): os.utime(p, (1e9, 1e9))
     Fake.abs_items = {"li_0": {"relPath": "Frank Herbert/Dune", "metadata": {"title": "Dune", "authors": [{"name": "Frank Herbert"}], "series": []}}}
@@ -531,6 +536,47 @@ def exchange(F, me, get, state, a, n):
     ok(me("POST", f"/api/shelf/scan/{a['id']}", {})); until("it is seen", lambda: not any(r["unseen"] for r in shelf()))
     for x in ("b_new", "b_lamp"): Fake.books.pop(x)
     Fake.imports.clear(); Fake.abs_items = {}; shutil.rmtree(LIB / "abs/Bo Reed"); shutil.rmtree(LIB / "abs/Ada Marsh"); shutil.rmtree(LIB / "abs/Frank Herbert"); settled()
+
+
+def moving(F, me, bob, get, state, a, n, lamp, find, send, settled):
+    """Recordings can be moved both ways, and everything can be deleted, by an admin."""
+    at = LIB / "abs/Bo Reed/Lamp"; wave = (at / "Lamp.wav").read_bytes(); shelf = lambda: ok(me("GET", "/api/shelf"))
+    listed = {"relPath": "Bo Reed/Lamp", "metadata": {"title": "Lamp", "authors": [{"name": "Bo Reed"}], "series": []}}
+    def undo(name):
+        x = next(x for x in ok(me("GET", "/api/assist"))["suggestions"] if x["name"].startswith(name) and x["undo"]); ok(me("POST", f"/api/assist/{x['id']}/undo", {})); return x
+    def answer(i, end="done", **f):
+        it = state(i, "review"); url = f"/api/deliveries/{it['deliveries'][0]['id']}/homes/{it['works'][0]['id']}"; ok(me("PUT", url, {"home": "b_lamp", "files": [x["path"] for x in ok(me("GET", url))["recording"]["parts"] if x["on"]], **f})); return state(i, end)
+    # Left out: nothing was sent, so nothing goes
+    Fake.imports.pop("b_lamp"); answer(send(lamp, n["id"], moves=True), home=None); assert (at / "Lamp.wav").exists() and "b_lamp" not in Fake.imports or not Fake.imports["b_lamp"], Fake.imports
+    # Moved into Tandem: the original waits for a while, and can come back. The e-book beside it was never part of that
+    # Not before Tandem is through with it, which it may never be
+    i = send(lamp, n["id"], moves=True); answer(i, end="delivering"); until("it waits", lambda: Fake.imports.get("b_lamp")); time.sleep(2.5); assert get(i)["state"] == "delivering" and (at / "Lamp.wav").exists() and len(Fake.imports["b_lamp"]) == 1
+    Fake.imports["b_lamp"][0].update(state="failed", message="Only 2% was found."); it = state(i, "failed"); assert "Only 2%" in it["error"] and "still there" in it["error"] and (at / "Lamp.wav").exists(), it
+    Fake.imports["b_lamp"][0].update(state="done"); ok(me("POST", f"/api/items/{i}/retry", {})); it = state(i, "done"); assert Fake.imports["b_lamp"][0]["files"] == ["Lamp.wav"] and not (at / "Lamp.wav").exists() and (at / "Lamp.epub").exists() and "brought back" in it["error"], it
+    assert "Moved to Tandem" in undo("Lamp")["result"] and (at / "Lamp.wav").read_bytes() == wave and not (LIB / "abs/.porterr-removed").exists()
+    # Out of Tandem for good: one file here, and only the recording goes there
+    Fake.exports.pop("b_lamp", None); shutil.rmtree(at); (rec,) = find("Lamp", n["id"], "audiobook")
+    it = state(send(rec, a["id"], moves=True), "done"); assert (at / "Lamp.m4b").read_bytes() == b"one m4b" and "b_lamp" not in Fake.imports and "b_lamp" in Fake.books, it
+    assert find("Lamp", n["id"], "book") and not find("Lamp", n["id"], "audiobook")
+    # Deleting is for admins in the browser. A folder keeps the files for a while, and the app forgets the entry
+    (lamp,) = find("Lamp", a["id"], "audiobook"); Fake.abs_items["li_5"] = listed; (at / "cover.jpg").write_bytes(b"c")
+    tool = Client(me.base, ok(me("POST", "/api/tokens", {"name": "x"}))["token"])
+    for who in (bob, tool): assert who("POST", "/api/shelf/delete", {"ids": [lamp]})[0] == 403
+    assert (at / "Lamp.m4b").exists() and ok(me("POST", "/api/shelf/delete", {"ids": [lamp]})) == {"deleted": 1, "back": 1, "left": []}
+    assert not at.exists() and "li_5" not in Fake.abs_items and not find("Lamp", a["id"], "audiobook")
+    undo("Lamp (Audiobookshelf)"); assert (at / "Lamp.m4b").read_bytes() == b"one m4b" and (at / "cover.jpg").exists() and find("Lamp", a["id"], "audiobook")
+    # One that is on its way stays, and so does a recording when it isn't clear which
+    (lamp,) = find("Lamp", a["id"], "audiobook"); i = send(lamp, n["id"]); state(i, "review")
+    r = ok(me("POST", "/api/shelf/delete", {"ids": [lamp]})); assert not r["deleted"] and "on its way" in r["left"][0]["why"] and (at / "Lamp.m4b").exists(), r
+    answer(i)
+    Fake.imports["b_lamp"] = [{"id": f"imp_{x}", "state": "done", "profile_id": "p_ab", "files": []} for x in "ab"]; (rec,) = find("Lamp", n["id"], "audiobook")
+    r = ok(me("POST", "/api/shelf/delete", {"ids": [rec]})); assert "2 recordings" in r["left"][0]["why"] and len(Fake.imports["b_lamp"]) == 2, r
+    # Tandem deletes for good: the recording alone, or the e-book
+    Fake.imports["b_lamp"].pop(); r = ok(me("POST", "/api/shelf/delete", {"ids": [rec]})); assert r == {"deleted": 1, "back": 0, "left": []} and "b_lamp" not in Fake.imports and "b_lamp" in Fake.books, r
+    (book,) = find("Lamp", n["id"], "book"); assert ok(me("POST", "/api/shelf/delete", {"ids": [book]}))["deleted"] == 1 and "b_lamp" not in Fake.books
+    assert not find("Lamp", n["id"], "book") and not [x for x in ok(me("GET", "/api/assist"))["suggestions"] if x["name"] and not x["undo"]]
+    Fake.books["b_lamp"] = ("Lamp", "Bo Reed", b"")
+    print("moving recordings and deleting ok")
 
 
 def assistant(F, me, bob, conn, a, k, n):
@@ -575,7 +621,7 @@ def assistant(F, me, bob, conn, a, k, n):
     prompt = Fake.asked[0]["messages"][1]["content"]; assert "tidy | up" in prompt and f"{bad}" in prompt and Fake.asked[0]["response_format"]["type"] == "json_schema"
     got = sorted((x["kind"], x["titles"][0]["title"]) for x in v["suggestions"] if x["state"] == "open")
     # With a wish, another library's copy may go too. It is still only a suggestion.
-    assert got == [("advise", "PHM"), ("correct", "Dune Messiah"), ("correct", "PHM"), ("correct", "emma_final"), ("remove", "Dune Messiah"), ("remove", "Emma")], got
+    assert got == [("advise", "PHM"), ("correct", "Dune Messiah"), ("correct", "PHM"), ("correct", "emma_final"), ("move", "PHM"), ("remove", "Dune Messiah"), ("remove", "Emma")], got
     pick = lambda kind, title: next(x for x in view()["suggestions"] if (x["kind"], x["titles"][0]["title"] if x["titles"] else (x["meta"] or {}).get("title")) == (kind, title))
     assert (kav / "Emma copy/Emma.epub").exists() and Fake.abs_items["li_1"]["metadata"]["title"] == "PHM", "suggesting changes nothing"
     def do(x):

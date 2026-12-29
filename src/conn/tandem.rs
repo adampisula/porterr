@@ -1,4 +1,4 @@
-use super::{Delivery, Held, Home, Input, Kind, Library, Open, Type, field, send};
+use super::{Delivery, Held, Home, Input, Kind, Library, Open, Took, Type, field, send};
 use crate::deliver::inside;
 use crate::media::{self, Media, Meta, Shelved, Work, WorkFile};
 use anyhow::{Context, Result, bail, ensure};
@@ -48,7 +48,6 @@ fn id(work: &Work) -> Result<&str> {
 fn recording(work: &Work) -> bool {
     work.files.first().is_some_and(|f| media::is_audio(&f.path))
 }
-const ELSEWHERE: &str = "Porterr doesn’t delete recordings from Tandem, since their copy is a new file. Remove it on the page of the book in Tandem.";
 
 fn ready(b: &Value) -> bool {
     b["status"].as_str().is_none_or(|s| s == "ready")
@@ -83,21 +82,34 @@ impl Tandem {
         Ok((parts.next().unwrap_or(0), parts.next().unwrap_or(0)) >= (1, 11))
     }
 
+    /// The finished recordings of a book, as import and voice.
+    async fn imports(&self, id: &str) -> Result<Vec<(String, String)>> {
+        let v: Value = send("Tandem", self.http.get(format!("{}/api/v1/admin/books/{id}/audiobook", self.url)).bearer_auth(&self.key)).await?.json().await.context("Tandem sent an answer Porterr can’t read")?;
+        Ok(v["imports"].as_array().into_iter().flatten().filter(|i| i["state"] == "done").filter_map(|i| Some((i["id"].as_str()?.to_owned(), i["profile_id"].as_str()?.to_owned()))).collect())
+    }
+    /// The finished recordings of a book that a file can be made of, as import and voice, and all that
+    /// Tandem says about its files.
+    async fn voices(&self, id: &str) -> Result<(Vec<(String, String)>, Value)> {
+        let made = self.imports(id).await?;
+        let v: Value = send("Tandem", self.http.get(format!("{}/api/v1/books/{id}/exports", self.url)).bearer_auth(&self.key)).await?.json().await.context("Tandem sent an answer Porterr can’t read")?;
+        let found = v["voices"].as_array().into_iter().flatten().filter_map(|v| made.iter().find(|m| v["profile_id"] == m.1.as_str())).cloned().collect();
+        Ok((found, v))
+    }
+    async fn forget_recording(&self, import: &str) -> Result<()> {
+        ensure!(import.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')), "Tandem gave this recording an id that Porterr can’t use.");
+        send("Tandem", self.http.delete(format!("{}/api/v1/admin/audiobooks/{import}", self.url)).bearer_auth(&self.key)).await?;
+        Ok(())
+    }
+
     /// Has Tandem make one file of a recording, which takes minutes, and returns its address and size.
     async fn export(&self, id: &str) -> Result<(String, u64)> {
-        let json = async |r: reqwest::RequestBuilder| -> Result<Value> { send("Tandem", r.bearer_auth(&self.key)).await?.json().await.context("Tandem sent an answer Porterr can’t read") };
         ensure!(self.hands_out().await?, "This Tandem can’t hand out recordings yet. Update it to 0.11 or newer, then try again.");
-        let imports = json(self.http.get(format!("{}/api/v1/admin/books/{id}/audiobook", self.url))).await?;
-        let recordings: Vec<&str> = imports["imports"].as_array().into_iter().flatten().filter(|i| i["state"] == "done").filter_map(|i| i["profile_id"].as_str()).collect();
         let at = format!("{}/api/v1/books/{id}/exports", self.url);
         let end = tokio::time::Instant::now() + Duration::from_secs(6 * 3600);
-        let (mut voice, mut asked) = (None, false);
+        let mut asked = false;
         loop {
-            let v = json(self.http.get(&at)).await?;
-            if voice.is_none() {
-                voice = v["voices"].as_array().into_iter().flatten().filter_map(|v| v["profile_id"].as_str()).find(|p| recordings.contains(p)).map(str::to_owned);
-            }
-            let voice = voice.as_deref().context("Tandem has no finished recording of this book.")?;
+            let (recordings, v) = self.voices(id).await?;
+            let voice = recordings.first().context("Tandem has no finished recording of this book.")?.1.as_str();
             // There is one at a time for each book, and it may be of another voice.
             match v["exports"].as_array().into_iter().flatten().find(|e| e["kind"] == "m4b") {
                 Some(e) if e["state"] == "running" => {}
@@ -107,7 +119,7 @@ impl Tandem {
                 }
                 Some(e) if e["profile_id"] == voice && asked => bail!("Tandem couldn’t make a file of this recording. {}", e["error"].as_str().unwrap_or_default()),
                 _ => {
-                    json(self.http.post(&at).json(&json!({ "kind": "m4b", "profile_id": voice }))).await?;
+                    send("Tandem", self.http.post(&at).bearer_auth(&self.key).json(&json!({ "kind": "m4b", "profile_id": voice }))).await?;
                     asked = true;
                 }
             }
@@ -209,14 +221,28 @@ impl Library for Tandem {
     fn asks(&self, media: Media) -> bool {
         media == Media::Audiobook
     }
+    async fn took(&self, pick: &crate::db::Pick) -> Result<Took> {
+        let v: Value = send("Tandem", self.http.get(format!("{}/api/v1/admin/books/{}/audiobook", self.url, pick.home)).bearer_auth(&self.key)).await?.json().await.context("Tandem sent an answer Porterr can’t read")?;
+        let above = crate::recording::common(pick.files.iter().map(String::as_str));
+        let mut sent: Vec<&str> = pick.files.iter().map(|f| &f[above.len()..]).collect();
+        sent.sort_unstable();
+        // An older try with the same files may have failed.
+        let mine: Vec<&Value> = v["imports"].as_array().into_iter().flatten().filter(|i| {
+            let mut names: Vec<&str> = i["files"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            names.sort_unstable();
+            names == sent
+        }).collect();
+        Ok(if mine.iter().any(|i| i["state"] == "done") {
+            Took::Yes
+        } else if mine.iter().any(|i| i["state"] != "failed") {
+            Took::NotYet
+        } else {
+            Took::No(mine.last().map_or("It no longer has the recording.", |i| i["message"].as_str().unwrap_or("It doesn’t say why.")).to_owned())
+        })
+    }
     async fn homes(&self) -> Result<Vec<Home>> {
         Ok(self.books().await?.iter().filter(|b| ready(b)).filter_map(|b| Some(Home { id: b["id"].as_str()?.to_owned(), meta: details(b), seconds: b["est_duration_ms"].as_u64().map(|ms| ms / 1000).filter(|s| *s > 0), taken: b["has_audiobook"].as_bool().unwrap_or(false) })).collect())
     }
-    fn keeps(&self, media: Media) -> bool {
-        // It makes a voice out of a recording, in a lower quality.
-        media != Media::Audiobook
-    }
-
     fn corrects(&self, _: &Work, media: Media) -> Result<String> {
         ensure!(media != Media::Audiobook, "Tandem calls a recording what its e-book is called. Correct the e-book instead.");
         Ok("Changes it in Tandem".into())
@@ -240,7 +266,14 @@ impl Library for Tandem {
         Ok(json!({ "book": id, "details": before }))
     }
     async fn discard(&self, work: &Work, _: &str) -> Result<Option<Value>> {
-        ensure!(!recording(work), "{ELSEWHERE}");
+        if recording(work) {
+            let all = self.imports(id(work)?).await?;
+            ensure!(!all.is_empty(), "Tandem has no finished recording of this book.");
+            // The list shows one entry for all of them, so it can't be told which is meant.
+            ensure!(all.len() == 1, "Tandem has {} recordings of this book. Delete the one you mean on the page of the book in Tandem.", all.len());
+            self.forget_recording(&all[0].0).await?;
+            return Ok(None);
+        }
         send("Tandem", self.http.delete(format!("{}/api/v1/books/{}", self.url, id(work)?)).bearer_auth(&self.key)).await?;
         Ok(None)
     }
@@ -299,7 +332,13 @@ impl Library for Tandem {
         Ok(scratch.to_owned())
     }
     async fn remove(&self, work: &Work, files: &[String]) -> Result<()> {
-        ensure!(!recording(work), "{ELSEWHERE}");
+        if recording(work) && !files.is_empty() {
+            // Only the one that was copied, which is the one Tandem made the file of.
+            let (recordings, v) = self.voices(id(work)?).await?;
+            let copied = v["exports"].as_array().into_iter().flatten().find(|e| e["kind"] == "m4b" && e["state"] == "done").and_then(|e| e["profile_id"].as_str());
+            let (import, _) = recordings.iter().find(|(_, voice)| Some(voice.as_str()) == copied).context("Porterr can’t tell which recording it copied. Remove it on the page of the book in Tandem.")?;
+            return self.forget_recording(import).await;
+        }
         if !files.is_empty() {
             send("Tandem", self.http.delete(format!("{}/api/v1/books/{}", self.url, id(work)?)).bearer_auth(&self.key)).await?;
         }

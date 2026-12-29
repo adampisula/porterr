@@ -8,7 +8,7 @@ type Titled = { id: number; media: Media; title: string; author: string; series:
 type How = { label: string; library: string; text: string; by_hand?: boolean; final?: boolean };
 type Suggestion = {
   id: number; kind: Kind; why: string; state: 'open' | 'doing' | 'done' | 'failed'; result: string | null; undo: boolean; titles: Titled[];
-  meta: Meta | null; checked: string | null; guess: boolean; to: { label: string; library: string } | null; keep: Titled | null; how: How[]; paths: string[];
+  meta: Meta | null; checked: string | null; guess: boolean; name: string; to: { label: string; library: string } | null; keep: Titled | null; how: How[]; paths: string[];
 };
 type Run = { done: number; of: number; working: boolean; error: string | null; at: number };
 type View = { assistant: { name: string; type: string; url: string | null; model: string | null } | null; run: Run | null; suggestions: Suggestion[] };
@@ -21,6 +21,8 @@ const groups: { kind: Kind; title: string; one: string; again: string; all?: str
   { kind: 'advise', title: 'Worth knowing', one: '', again: '' },
 ];
 const host = (url: string | null) => { try { return new URL(url!).host; } catch { return 'your model server'; } };
+
+const doneName = (s: Suggestion) => s.name || (s.meta?.title ?? s.titles[0]?.title ?? s.keep?.title ?? 'Removed');
 
 /** What the assistant suggests. Every change waits for a click. */
 export function CleanupPage() {
@@ -65,7 +67,7 @@ export function CleanupPage() {
             <section>
               <div class="line"><h2>Done</h2></div>
               <ul class="panel list"><For each={done()}>{(s) => (
-                <li class="line"><div><b class="wrap">{s.meta?.title ?? s.titles[0]?.title ?? s.keep?.title ?? 'Removed'}</b><p class="sub wrap">{s.result}</p></div><Show when={s.undo}><button class="btn end" onClick={() => act(() => api('POST', `/api/assist/${s.id}/undo`, {}))}>Undo<span class="sr"> {s.meta?.title ?? s.keep?.title}</span></button></Show></li>
+                <li class="line"><div><b class="wrap">{doneName(s)}</b><p class="sub wrap">{s.result}</p></div><Show when={s.undo}><button class="btn end" onClick={() => act(() => api('POST', `/api/assist/${s.id}/undo`, {}))}>Undo<span class="sr"> {doneName(s)}</span></button></Show></li>
               )}</For></ul>
             </section>
           </Show>
@@ -96,7 +98,7 @@ function Suggested(p: { s: Suggestion; label: string }) {
     <li class="sugg">
       <Cover src={p.s.meta?.cover || t()?.cover || ''} media={t()?.media ?? 'book'} />
       <div class="sugg-what">
-        <div><b class="wrap">{p.s.titles.length > 1 && p.s.kind === 'advise' ? p.s.titles.map((x) => x.title).join(', ') : t()?.title}</b><p class="sub wrap">{[t() && mediaName[t().media], t()?.author, [...new Set(p.s.titles.map((x) => x.library))].join(', ')].filter(Boolean).join(' · ')}</p></div>
+        <div><b class="wrap">{p.s.titles.length > 1 && p.s.kind === 'advise' ? p.s.titles.map((x) => x.title).join(', ') : (t()?.title ?? p.s.name)}</b><p class="sub wrap">{[t() && mediaName[t().media], t()?.author, [...new Set(p.s.titles.map((x) => x.library))].join(', ')].filter(Boolean).join(' · ')}</p></div>
         <Show when={p.s.kind === 'correct' && t()?.path}><p class="sub wrap">{t().path}</p></Show>
         <Show when={p.s.why}><p class="wrap">{p.s.why}</p></Show>
         <Show when={p.s.kind === 'correct'}>

@@ -85,7 +85,7 @@ in the same Kavita.
 - Light and dark, WCAG 2.2 AA, English only.
 - No searching for torrents. That stays with the tracker sites and Prowlarr.
 
-- What Porterr can find out for certain it suggests by itself. The assistant comes after that, is optional and only suggests. Each suggestion is checked by Porterr's own rules, and a person carries it out. Removed files can be brought back for 30 days.
+- What Porterr can find out for certain it suggests by itself. The assistant comes after that, is optional and only suggests. Each suggestion is checked by Porterr's own rules, and a person carries it out. Removed files can be brought back for 30 days, also those a person deletes on the Library page.
 - Details are written into EPUB files only when someone corrects them, never into new downloads. Audio files are never changed: Audiobookshelf and Tandem keep their own details.
 - Folders are chosen in the page. The compose file only mounts them, as with Radarr.
 

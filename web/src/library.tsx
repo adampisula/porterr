@@ -25,6 +25,7 @@ export function LibraryPage() {
   const [picked, setPicked] = createSignal<ReadonlySet<string>>(new Set());
   const [open, setOpen] = createSignal<Title | null>(null);
   const [sending, setSending] = createSignal<Title[] | null>(null);
+  const [going, setGoing] = createSignal<Title[] | null>(null);
 
   const titles = createMemo(() => {
     const all = new Map<string, Title>();
@@ -89,10 +90,12 @@ export function LibraryPage() {
         <div class="bar-pick" role="region" aria-label="Selection">
           <p><b>{chosen().length} selected</b></p>
           <button class="btn btn-quiet end" onClick={() => setPicked(new Set<string>())}>Clear</button>
+          <Show when={admin()}><button class="btn" onClick={() => setGoing(chosen())}>Delete</button></Show>
           <button class="btn btn-main" onClick={() => setSending(chosen())}>Copy or move</button>
         </div>
       </Show>
-      <Details title={open()} close={() => setOpen(null)} send={(t) => { setOpen(null); setSending([t]); }} />
+      <Details title={open()} close={() => setOpen(null)} send={(t) => { setOpen(null); setSending([t]); }} remove={(t) => { setOpen(null); setGoing([t]); }} />
+      <Remove titles={going()} from={where()} close={() => setGoing(null)} gone={() => { setGoing(null); setPicked(new Set<string>()); }} />
       <Send titles={sending()} from={where()} close={() => setSending(null)} sent={() => { setSending(null); setPicked(new Set<string>()); }} />
     </Show>
   );
@@ -116,7 +119,7 @@ function Unseen(p: { rows: Shelved[] }) {
 }
 
 /** What a title is and where its files are. */
-function Details(p: { title: Title | null; close: () => void; send: (t: Title) => void }) {
+function Details(p: { title: Title | null; close: () => void; send: (t: Title) => void; remove: (t: Title) => void }) {
   const [rows] = createResource(() => p.title, (t) => Promise.all(t.rows.map((r) => api<ShelvedFull>('GET', `/api/shelf/${r.id}`))));
   const [meta, setMeta] = createSignal<Meta | null>(null);
   const name = (id: number) => state()?.connections.find((c) => c.id === id)?.name;
@@ -129,7 +132,7 @@ function Details(p: { title: Title | null; close: () => void; send: (t: Title) =
   };
   return (
     <Dialog open={!!p.title} onClose={p.close} title={p.title?.title ?? ''} lead={p.title?.unclear ? `Porterr isn’t sure which ${mediaName[p.title.media].toLowerCase()} this is.` : p.title?.author} onSubmit={save}
-      actions={<><button type="button" class="btn" onClick={() => p.send(p.title!)}>Copy or move</button><button class="btn btn-main" disabled={!meta()?.title.trim()}>Save details</button></>}>
+      actions={<><Show when={admin()}><button type="button" class="btn btn-quiet" onClick={() => p.remove(p.title!)}>Delete</button></Show><button type="button" class="btn" onClick={() => p.send(p.title!)}>Copy or move</button><button class="btn btn-main" disabled={!meta()?.title.trim()}>Save details</button></>}>
       <Show when={!rows.loading && !rows.error && rows()} fallback={<p class="muted">{rows.error ? (rows.error as Error).message : 'Loading'}</p>}>{(all) => {
         const best = all().find((r) => r.candidates.length) ?? all()[0];
         return (
@@ -149,6 +152,52 @@ function Details(p: { title: Title | null; close: () => void; send: (t: Title) =
   );
 }
 
+/** Asks which copies should go, and says what can't be taken back. */
+function Remove(p: { titles: Title[] | null; from: number; close: () => void; gone: () => void }) {
+  const [from, setFrom] = createSignal<number[]>([]);
+  const [sure, setSure] = createSignal(false);
+  const [busy, setBusy] = createSignal(false);
+  const [left, setLeft] = createSignal<{ title: string; why: string }[]>([]);
+  const all = () => p.titles?.flatMap((t) => t.rows) ?? [];
+  const homes = createMemo(() => state()?.connections.filter((c) => all().some((r) => r.library_id === c.id)) ?? []);
+  // With copies in several libraries, a person says which ones.
+  createEffect(on(() => p.titles, (t) => { if (t) { setFrom(homes().length === 1 ? [homes()[0].id] : homes().some((h) => h.id === p.from) ? [p.from] : []); setSure(false); setLeft([]); } }));
+  const rows = createMemo(() => all().filter((r) => from().includes(r.library_id)));
+  const tandem = (r: Shelved) => homes().find((h) => h.id === r.library_id)?.type === 'tandem';
+  const final = () => rows().some(tandem);
+  const flip = (id: number, on: boolean) => { setSure(false); setFrom(on ? [...from(), id] : from().filter((x) => x !== id)); };
+  const submit = async () => {
+    if (busy() || !rows().length) return;
+    if (final() && !sure()) return void setSure(true);
+    setBusy(true); setLeft([]);
+    const r = await act(() => api<{ deleted: number; back: number; left: { title: string; why: string }[] }>('POST', '/api/shelf/delete', { ids: rows().map((r) => r.id) }));
+    setBusy(false); setSure(false);
+    if (!r) return;
+    const back = r.back === r.deleted ? 'You can bring that back under Clean up for 30 days.' : `${r.back} of them can be brought back under Clean up for 30 days.`;
+    if (r.deleted) toast(`Deleted ${what(r.deleted)}.${r.back ? ` ${back}` : ''}`);
+    void loadState();
+    if (r.left.length) setLeft(r.left); else p.gone();
+  };
+  const what = (n: number) => plural(n, homes().length > 1 ? 'copy' : 'title', homes().length > 1 ? 'copies' : 'titles');
+  return (
+    <Dialog open={!!p.titles} onClose={p.close} title={p.titles?.length === 1 ? `Delete ${p.titles[0].title}?` : `Delete these ${p.titles?.length ?? ''}?`} onSubmit={submit}
+      actions={<><button type="button" class="btn" onClick={p.close}>Cancel</button><button class="btn bad" disabled={busy() || !rows().length}>{busy() ? 'Deleting' : sure() ? 'Really delete for good?' : rows().length ? `Delete ${what(rows().length)}` : 'Delete'}</button></>}>
+      <Show when={homes().length > 1} fallback={<p class="muted">From {homes()[0]?.name}</p>}>
+        <div class="field"><span>From</span><div class="checks column"><For each={homes()}>{(l) => (
+          <label class="check"><input type="checkbox" checked={from().includes(l.id)} onChange={(e) => flip(l.id, e.currentTarget.checked)} /><span>{l.name}<span class="sub"> {plural(all().filter((r) => r.library_id === l.id).length, 'title')}</span></span></label>
+        )}</For></div></div>
+      </Show>
+      <Show when={rows().some((r) => !tandem(r))}><p>The files are put aside. For 30 days you can bring them back under Clean up, then they are deleted.<Show when={rows().some((r) => homes().find((h) => h.id === r.library_id)?.type === 'audiobookshelf')}> Audiobookshelf forgets how far you listened, and that doesn’t come back.</Show></p></Show>
+      <Show when={final()}><Note bad>
+        <b>Tandem deletes for good.</b>
+        <Show when={rows().some((r) => tandem(r) && r.media === 'book')}> With an e-book go its audio and reading positions.</Show>
+        <Show when={rows().some((r) => tandem(r) && r.media === 'audiobook')}> Of a recording only the audio goes, the e-book stays.</Show>
+      </Note></Show>
+      <Show when={left().length}><div role="alert"><p class="bad">{plural(left().length, 'title')} couldn’t be deleted.</p><ul class="plan"><For each={left()}>{(l) => <li><b class="wrap">{l.title}</b><p class="muted wrap">{l.why}</p></li>}</For></ul></div></Show>
+    </Dialog>
+  );
+}
+
 type Planned = { id: number; title: string; asks: boolean; to: { library_id: number; name: string; label: string; paths: string[] }[]; there: string[]; stays: string[]; not: string | null };
 const LINES = 60;
 
@@ -162,6 +211,7 @@ function Send(p: { titles: Title[] | null; from: number; close: () => void; sent
   const [busy, setBusy] = createSignal(false);
   const libraries = () => state()?.connections.filter((c) => c.kind === 'library' && c.enabled) ?? [];
   const types = () => [...new Set(rows().map((r) => mediaPlural[r.media].toLowerCase()))].join(' or ');
+  const fromTandem = (r: Shelved) => lib(r.library_id)?.type === 'tandem';
   const lib = (id: number) => libraries().find((l) => l.id === id);
   const homes = createMemo(() => libraries().filter((l) => p.titles?.some((t) => t.rows.some((r) => r.library_id === l.id))));
   createEffect(on(() => p.titles, (t) => {
@@ -176,6 +226,8 @@ function Send(p: { titles: Title[] | null; from: number; close: () => void; sent
   // Apps that could take it, if their connection said so.
   const could = createMemo(() => libraries().filter((l) => !fits().includes(l) && !sources().includes(l.id) && rows().some((r) => l.could.includes(r.media) && !l.media.includes(r.media))));
   const targets = createMemo(() => to().filter((id) => fits().some((l) => l.id === id)));
+  /** Tandem gets the only copy, so Porterr can't compare it. */
+  const intoTandem = (r: Shelved) => r.media === 'audiobook' && targets().length > 0 && targets().every((t) => lib(t)?.type === 'tandem');
   const order = createMemo(() => (p.titles && targets().length ? { ids: rows().map((r) => r.id), to: targets(), moves: moves(), trust: trust() } : null));
   const [plan] = createResource(order, (o) => api<Planned[]>('POST', '/api/shelf/plan', o));
   const lines = () => (order() && !plan.error ? plan.latest ?? [] : []);
@@ -209,9 +261,12 @@ function Send(p: { titles: Title[] | null; from: number; close: () => void; sent
         <Show when={could().length}><small>{could().map((l) => l.name).join(' and ')} can take {types()} too. {admin() ? <>Tick that type in <A class="more" href="/connections">its connection</A>.</> : 'An admin can turn that on.'}</small></Show>
       </div>
       <Show when={moves()}>
-        <Note>The originals are deleted once every copy is there and has been compared with them. Files that no library takes stay where they are.
-          <Show when={sources().some((s) => lib(s)?.type === 'tandem')}> Tandem also loses its audio and reading positions for them.</Show>
-          <Show when={sources().some((s) => lib(s)?.type === 'audiobookshelf')}> Audiobookshelf keeps listing them as missing until you remove them there.</Show>
+        <Note>
+          <Show when={rows().some((r) => !intoTandem(r))}>The originals are deleted once every copy is there and has been compared with them. Files that aren’t copied stay where they are. </Show>
+          <Show when={rows().some(intoTandem)}>Tandem first matches a recording with its e-book, which can take hours. If it turns it down, the originals stay. If not, they are put aside, and you can bring them back for 30 days. </Show>
+          <Show when={rows().some((r) => fromTandem(r) && r.media === 'book')}>With an e-book, Tandem also loses its audio and reading positions. </Show>
+          <Show when={rows().some((r) => fromTandem(r) && r.media === 'audiobook')}>Tandem hands out a recording as a new M4B file and then deletes its own. The e-book stays there. </Show>
+          <Show when={sources().some((s) => lib(s)?.type === 'audiobookshelf')}>Audiobookshelf forgets how far you listened.</Show>
         </Note>
       </Show>
       <Show when={plan.error}><p class="bad" role="alert">{(plan.error as Error).message}</p></Show>

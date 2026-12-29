@@ -3,7 +3,7 @@
 
 use crate::api::App;
 use crate::conn::{Kind, Library};
-use crate::db::{self, Conn, Item, ShelfRow, WorkRow};
+use crate::db::{self, Conn, DeliveryRow, Item, ShelfRow, WorkRow};
 use crate::deliver;
 use crate::engine;
 use crate::matcher;
@@ -254,17 +254,12 @@ fn plan(app: &App, o: &Order, row: ShelfRow, libraries: &[Conn], held: &HashSet<
     let mut p = Plan { row, meta, to: vec![], there, stays: vec![], not: None };
     if busy.contains(&p.row.id) {
         p.not = Some("It is on its way already.".into());
-    } else if o.moves && app.library(p.row.library_id)?.asks(p.row.media) {
-        p.not = Some("A recording leaves Tandem as a new file, so the original must not be deleted. Copy it instead.".into());
     } else if fits.is_empty() {
         p.not = Some(if p.there.is_empty() { format!("None of these libraries takes {}s.", p.row.media.word()) } else { format!("{} has it already.", p.there.join(" and ")) });
     }
     let (mut taken, mut moved) = (HashSet::new(), false);
     for c in fits {
         let library = app.library(c.id)?;
-        if o.moves && !library.keeps(p.row.media) {
-            p.not = p.not.take().or(Some(format!("{} doesn’t keep an audiobook as it is, so the original must not be deleted. Copy it instead.", c.name)));
-        }
         match library.takes(&work, p.meta.as_ref().unwrap_or(&p.row.meta), p.row.media) {
             Ok(files) => {
                 let from = (c.id == p.row.library_id).then(|| library.folder().map(PathBuf::from)).flatten();
@@ -335,28 +330,43 @@ pub async fn resolve(app: &Arc<App>, item: &Item, works: &[WorkRow]) -> Result<(
     Ok(())
 }
 
-/// Deletes the originals of a move. Only what was compared with every copy goes, and nothing goes
-/// when one of them differs. Returns a note about what stayed.
+/// Deletes the originals of a move. What was compared with every copy goes, and nothing goes when one
+/// of them differs. What an app took in where Porterr can't compare it is put aside, to be brought
+/// back if need be. Returns a note about what stayed.
 pub async fn clear(app: &Arc<App>, item: &Item, root: &std::path::Path, works: &[(&WorkRow, Work, &Meta)]) -> Result<Option<String>> {
     let source = app.library(item.from_library.context("no library")?)?;
-    let targets: Vec<Arc<dyn Library>> = app.db.deliveries(item.id)?.iter().map(|d| {
+    let targets: Vec<(Arc<dyn Library>, DeliveryRow)> = app.db.deliveries(item.id)?.into_iter().map(|d| {
         ensure!(d.state == "done", "Not every copy is there yet.");
-        app.library(d.library_id)
+        Ok((app.library(d.library_id)?, d))
     }).collect::<Result<_>>()?;
     ensure!(!targets.is_empty(), "It went nowhere, so nothing was deleted.");
     let (mut stayed, mut removed) = (vec![], vec![]);
-    for (_, work, meta) in works {
+    let mut aside = false;
+    for (row, work, meta) in works {
         let mut copies: BTreeMap<String, Vec<Option<PathBuf>>> = BTreeMap::new();
-        for t in &targets {
+        for (t, d) in &targets {
+            // Only what a person picked was sent there, which may be nothing.
+            let picked = t.asks(item.media).then(|| d.picks.get(&row.id.to_string()).cloned().flatten().map(|p| p.files).unwrap_or_default());
             for (from, to) in t.takes(work, meta, item.media)? {
-                copies.entry(from).or_default().push(to);
+                if picked.as_ref().is_none_or(|p| p.contains(&from)) {
+                    copies.entry(from).or_default().push(to);
+                }
             }
         }
+        let unseen: HashSet<String> = copies.iter().filter(|(_, to)| to.iter().all(Option::is_none)).map(|(f, _)| f.clone()).collect();
         stayed.extend(work.files.iter().filter(|f| !copies.contains_key(&f.path)).map(|f| f.path.clone()));
         let from = root.to_owned();
         let gone = tokio::task::spawn_blocking(move || compared(&from, copies)).await??;
-        source.remove(work, &gone).await?;
-        removed.extend(gone);
+        let (sent, same): (Vec<String>, Vec<String>) = gone.into_iter().partition(|f| source.folder().is_some() && unseen.contains(f));
+        source.remove(work, &same).await?;
+        if !sent.is_empty() {
+            let part = Work { name: work.name.clone(), files: work.files.iter().filter(|f| sent.contains(&f.path)).cloned().collect() };
+            let to = targets.iter().map(|(_, d)| d.name.as_str()).collect::<Vec<_>>().join(" and ");
+            crate::assist::put_aside(app, &*source, item, &part, &meta.title, &to).await?;
+            aside = true;
+        }
+        removed.extend(same);
+        removed.extend(sent);
     }
     if let Some(folder) = source.folder() {
         stayed.extend(deliver::leftovers(folder, &removed));
@@ -368,7 +378,14 @@ pub async fn clear(app: &Arc<App>, item: &Item, root: &std::path::Path, works: &
         }
     }
     let more = if stayed.len() > 3 { format!(" and {} more", stayed.len() - 3) } else { String::new() };
-    Ok((!stayed.is_empty()).then(|| format!("Stayed behind, because no library takes it: {}{more}", stayed.iter().take(3).cloned().collect::<Vec<_>>().join(", "))))
+    let mut notes = vec![];
+    if aside {
+        notes.push("The originals can be brought back for 30 days, under Clean up.".to_owned());
+    }
+    if !stayed.is_empty() {
+        notes.push(format!("Stayed behind, because it wasn’t copied: {}{more}", stayed.iter().take(3).cloned().collect::<Vec<_>>().join(", ")));
+    }
+    Ok((!notes.is_empty()).then(|| notes.join(" ")))
 }
 
 /// Which originals may be deleted. Fails when a copy is missing or differs.
