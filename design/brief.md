@@ -56,7 +56,7 @@ in the same Kavita.
 | Library | Audiobookshelf, Kavita, Stump, Tandem, plain folder | Media types it takes, folder and layout template or upload, what to do after copying |
 | Lookup | Open Library, Audible, AniList, Comic Vine | Media types, priority, key if needed |
 | Notification | ntfy, webhook | Events it is sent |
-| Assistant | OpenAI-format server, Claude | Address, model, titles per question |
+| Assistant | OpenAI-format server, Claude | Address, model, reasoning effort, titles per question |
 
 - Every connection has a name, a short label of up to four letters for the queue, an on/off switch, a Test button and its own last error.
 - A type describes its own settings form, so the web page needs no new screen for a new type.

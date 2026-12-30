@@ -139,7 +139,7 @@ same title, gaps in a series, messy folders, and recordings that Tandem or Audio
 
 If you add an assistant under Connections, a language model then looks at the rest: misspelled titles, unclear ones,
 and titles in the wrong library. You can also ask it for something, such as "put all
-Dune books in one folder".
+Dune books in one folder". **Reasoning effort** in its connection sets how long it thinks before it answers.
 
 - **Nothing happens by itself.** Porterr drops ideas of the model that don't fit your libraries or that no lookup or
   file name supports, and waits for your click on each one.

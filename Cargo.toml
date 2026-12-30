@@ -1,6 +1,6 @@
 [package]
 name = "porterr"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 description = "Takes torrents of audiobooks, books and comics to every library app that wants them"
 

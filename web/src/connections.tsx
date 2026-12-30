@@ -110,7 +110,7 @@ function Form(p: { type: ConnType; d: Draft; set: (d: Partial<Draft>) => void; p
         <Show when={p.type.kind === 'library'}><label class="field"><span>Short name</span><input class="input caps" maxlength="4" placeholder={p.type.label} value={p.d.label} onInput={(e) => p.set({ label: e.currentTarget.value })} /></label></Show>
       </div>
       <Show when={p.type.media.length > 1}><div class="field"><span>Takes</span><MediaChips value={p.d.media} allowed={p.type.media} onChange={(media) => p.set({ media })} /><Show when={p.type.kind === 'library'}><small>What Porterr sends there. What is in it already shows in the library either way.</small></Show></div></Show>
-      <For each={usual()}>{(f) => f.input === 'folder' ? <Folder f={f} d={p.d} put={p.put} /> : <Text f={f} d={p.d} put={p.put} />}</For>
+      <For each={usual()}>{(f) => f.input === 'folder' ? <Folder f={f} d={p.d} put={p.put} /> : f.input === 'choice' ? <Choice f={f} d={p.d} put={p.put} /> : <Text f={f} d={p.d} put={p.put} />}</For>
       <Show when={shown().some((f) => f.input === 'layout')}>
         <For each={shown().filter((f) => f.input === 'layout')}>{(f) => (
           <label class="field"><span>{f.label}</span><input class="input" spellcheck={false} autocapitalize="off" value={String(p.d.settings[f.key] ?? '')} placeholder={f.default} onInput={(e) => p.put(f.key, e.currentTarget.value)} />
@@ -166,6 +166,13 @@ function Folder(p: { f: Field; d: Draft; put: (k: string, v: string) => void }) 
     </div>
   );
 }
+
+const Choice = (p: { f: Field; d: Draft; put: (k: string, v: string) => void }) => (
+  <label class="field"><span>{p.f.label}</span>
+    <select class="input" onChange={(e) => p.put(p.f.key, e.currentTarget.value)}><For each={p.f.options}>{([value, name]) => <option value={value} selected={String(p.d.settings[p.f.key] ?? p.f.default) === value}>{name}</option>}</For></select>
+    <Show when={p.f.hint}><small>{p.f.hint}</small></Show>
+  </label>
+);
 
 const Text = (p: { f: Field; d: Draft; put: (k: string, v: string) => void }) => {
   const saved = () => p.d.secrets.includes(p.f.key);

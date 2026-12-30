@@ -54,7 +54,7 @@ def wav(seconds):
 class Fake(BaseHTTPRequestHandler):
     """qBittorrent, Audiobookshelf, Kavita, Stump, Tandem and ntfy at once."""
     torrents, seen, down, tandem_ok, logins, books = {}, [], False, False, 0, {}
-    extra, imports, lose, abs_items, said, asked, model_down = {}, {}, False, {}, [], [], False
+    extra, imports, lose, abs_items, said, asked, model_down, strict_server = {}, {}, False, {}, [], [], False, False
     api, exports, unscanned, catalogue, covers, aloud = "1.10.0", {}, {}, [], {}, set()
 
     def log_message(self, *a): pass
@@ -97,6 +97,8 @@ class Fake(BaseHTTPRequestHandler):
                 return self.answer(200, [{"name": n, "size": s, "priority": pr} for n, s, pr in t["files"]])
         if p == "/v1/chat/completions":
             if b'\\"ready' in body: return self.answer(200, {"choices": [{"finish_reason": "stop", "message": {"content": '{"word": "ready"}'}}]})
+            if c.strict_server and "chat_template_kwargs" in json.loads(body): return self.answer(400, {"error": {"message": "Unknown argument"}})
+            if json.loads(body).get("reasoning_effort") == "xhigh": return self.answer(400, {"error": {"message": "xhigh is not supported"}})
             c.asked.append(json.loads(body))
             if c.model_down: return self.answer(500, b"no memory")
             text = c.said[len(c.asked) - 1](c.asked[-1]["messages"][1]["content"]) if len(c.asked) <= len(c.said) else '{"suggestions": []}'
@@ -728,6 +730,12 @@ def assistant(F, me, bob, conn, a, k, n):
     # A model that fails or babbles is an error, not a crash
     Fake.model_down = True; look(); assert "500" in view()["run"]["error"], view()["run"]
     Fake.model_down = False; Fake.said = [lambda t: "I would rather not."] * 9; Fake.asked.clear()
+    # How hard it thinks: nothing is said unless someone chooses, and a server that refuses it says so
+    look(); assert "reasoning_effort" not in Fake.asked[-1] and "chat_template_kwargs" not in Fake.asked[-1]
+    think = lambda e: me("PUT", f"/api/connections/{c['id']}", {"type": "openai", "name": "AI", "media": [], "settings": {"url": F, "model": "m", "batch": "1000", "effort": e}})
+    ok(think("none")); look(); assert (Fake.asked[-1]["reasoning_effort"], Fake.asked[-1]["chat_template_kwargs"]["enable_thinking"], Fake.asked[-1]["response_format"]["type"]) == ("none", False, "json_schema"), Fake.asked[-1]
+    Fake.strict_server = True; ok(think("high")); look(); assert Fake.asked[-1]["reasoning_effort"] == "high" and "chat_template_kwargs" not in Fake.asked[-1] and "response_format" in Fake.asked[-1]; Fake.strict_server = False
+    ok(think("xhigh")); look(); assert "reasoning effort" in view()["run"]["error"] and "xhigh is not supported" in view()["run"]["error"], view()["run"]; assert think("huge")[0] == 400
     ok(me("PUT", f"/api/connections/{c['id']}", {"type": "openai", "name": "AI", "media": [], "settings": {"url": F, "model": "m", "batch": "5"}})); look(); assert "larger model" in view()["run"]["error"], view()["run"]
     ok(me("DELETE", f"/api/connections/{c['id']}")); assert view()["assistant"] is None
     shutil.rmtree(kav / "Emma copy"); shutil.rmtree(kav / "emma_final")

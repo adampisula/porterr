@@ -56,6 +56,8 @@ pub enum Input {
     Layout,
     /// A folder that Porterr sees.
     Folder,
+    /// One of the field's `options`.
+    Choice,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -68,10 +70,12 @@ pub struct Field {
     pub required: bool,
     /// Only shown when the connection takes this media type.
     pub media: Option<Media>,
+    /// What a choice offers: the value, and what people read.
+    pub options: &'static [(&'static str, &'static str)],
 }
 
 pub const fn field(key: &'static str, label: &'static str, input: Input) -> Field {
-    Field { key, label, input, hint: "", default: "", required: false, media: None }
+    Field { key, label, input, hint: "", default: "", required: false, media: None, options: &[] }
 }
 impl Field {
     pub const fn hint(self, hint: &'static str) -> Self {
@@ -79,6 +83,9 @@ impl Field {
     }
     pub const fn default(self, default: &'static str) -> Self {
         Field { default, ..self }
+    }
+    pub const fn options(self, options: &'static [(&'static str, &'static str)]) -> Self {
+        Field { options, ..self }
     }
     pub const fn needed(self) -> Self {
         Field { required: true, ..self }
@@ -402,6 +409,9 @@ impl Settings {
                     };
                     if f.required && v.is_empty() {
                         bail!("“{}” can’t be empty.", f.label);
+                    }
+                    if f.input == Input::Choice && !f.options.iter().any(|(o, _)| *o == v) {
+                        bail!("“{v}” is not a choice for “{}”.", f.label);
                     }
                     if f.input == Input::Layout {
                         crate::layout::check(v)?;
