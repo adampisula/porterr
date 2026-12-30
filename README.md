@@ -75,8 +75,13 @@ speech-to-text set up to line up the recording with the text.
 ## What you already have
 
 The Library page shows everything that is in your connected libraries, one row per title with a stub for each
-library that has it. Folders are read from disk, so an app's folder shows what is in it with or without a key.
-Reading changes nothing. Porterr looks up what each title is, and you can correct it.
+library that has it. A book and its audiobook are one title, and the stubs say which library has which. Folders are
+read from disk, so an app's folder shows what is in it with or without a key. Reading changes nothing. Porterr looks up
+what each title is, and you can correct it.
+
+Covers come from the libraries: from Tandem and Audiobookshelf as they show them, elsewhere from a picture beside the
+files or inside an EPUB, CBZ or audio file. Only when no library has one does the page show the one from a lookup.
+Porterr keeps small copies in `covers` in its data folder.
 
 An app may not have noticed files in its folder, for example when they were put on a network share, which gives no
 sign of it. With Audiobookshelf's address and key, Porterr says which audiobooks it doesn't show yet, and **Scan now**
@@ -94,7 +99,7 @@ Select titles and choose **Copy or move**. You see the exact paths before anythi
 With its address and key, Audiobookshelf also forgets the entry of what was moved, and with it how far you listened.
 Moving a book out of Tandem also deletes the audio and reading positions it has for it.
 
-**Delete** removes titles from the libraries you tick. Only admins can.
+**Delete** removes a title, as a book or as an audiobook, from the libraries you tick. Only admins can.
 
 - From a folder, the files are put aside for 30 days. **Clean up** lists them under Done, where Undo brings them back.
 - From Tandem they are gone for good, so Porterr asks twice. An e-book takes its audio along. A recording goes alone, and
@@ -152,6 +157,16 @@ curl -H "Authorization: Bearer $PORTERR_TOKEN" -F file=@book.torrent -F media=bo
 ```
 
 `GET /api/state` returns the queue. `media` is `audiobook`, `book` or `comic`.
+
+## Icon for a dashboard
+
+Anyone can open these without signing in, at the address of your Porterr:
+
+| File | |
+| --- | --- |
+| `/icon.svg` | Follows the light or dark theme of the browser |
+| `/icon-light.svg` | Always the one for light pages |
+| `/icon-dark.svg` | Always the one for dark pages |
 
 ## Settings outside the page
 

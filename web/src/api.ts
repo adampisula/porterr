@@ -20,7 +20,7 @@ export type Item = {
   from_library: number | null; from_name: string | null; moves: boolean;
 };
 /** A title in a library, short for the list and in full. */
-export type Shelved = { id: number; library_id: number; media: Media; group: string; title: string; author: string; series: string; number: string; cover: string; size: number; files: number; state: 'new' | 'sure' | 'unsure' | 'set'; unseen: boolean };
+export type Shelved = { id: number; library_id: number; media: Media; group: number; title: string; author: string; series: string; number: string; cover: string; /** Whether the cover is the library’s own. */ own: boolean; size: number; files: number; state: 'new' | 'sure' | 'unsure' | 'set'; unseen: boolean };
 export type ShelvedFull = { id: number; library_id: number; media: Media; name: string; files: { path: string; size: number }[]; size: number; meta: Meta; candidates: Candidate[]; state: Shelved['state']; folder: string | null };
 export type Kind = 'client' | 'library' | 'lookup' | 'notifier' | 'assistant';
 export type ConnInfo = { id: number; kind: Kind; type: string; name: string; label: string; media: Media[]; could: Media[]; enabled: boolean; receives: boolean; error: string | null };
@@ -182,3 +182,6 @@ export function setTheme(t: Theme) {
   try { if (t === 'system') localStorage.removeItem('theme'); else localStorage.setItem('theme', t); } catch { /* private mode */ }
   apply();
 }
+
+/** “book”, “book and audiobook” */
+export const kindsOf = (all: Media[]) => (['book', 'audiobook', 'comic'] as const).filter((m) => all.includes(m));

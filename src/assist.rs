@@ -562,7 +562,7 @@ fn work(r: &ShelfRow) -> Work {
 pub fn view(app: &App) -> Result<Value> {
     let rows: HashMap<i64, ShelfRow> = app.db.shelf("1", &[])?.into_iter().map(|r| (r.id, r)).collect();
     let conns: HashMap<i64, Conn> = app.db.conns()?.into_iter().map(|c| (c.id, c)).collect();
-    let title = |r: &ShelfRow| json!({ "id": r.id, "media": r.media, "title": r.current().title, "author": r.current().authors.join(", "), "series": r.current().series, "number": r.current().number, "cover": r.meta.cover, "year": r.current().year, "unseen": r.unseen, "library": conns.get(&r.library_id).map(|c| &c.name), "label": conns.get(&r.library_id).map(|c| &c.label), "files": r.files.len(), "size": r.size, "path": r.files.first().map(|f| &f.path).filter(|_| conns.get(&r.library_id).is_some_and(|c| c.type_id != "tandem")) });
+    let title = |r: &ShelfRow| json!({ "id": r.id, "media": r.media, "title": r.current().title, "author": r.current().authors.join(", "), "series": r.current().series, "number": r.current().number, "cover": r.cover(), "year": r.current().year, "unseen": r.unseen, "library": conns.get(&r.library_id).map(|c| &c.name), "label": conns.get(&r.library_id).map(|c| &c.label), "files": r.files.len(), "size": r.size, "path": r.files.first().map(|f| &f.path).filter(|_| conns.get(&r.library_id).is_some_and(|c| c.type_id != "tandem")) });
     let mut out = vec![];
     for s in suggestions(app, "kind != 'manual' AND state != 'dismissed' AND NOT (kind = 'remove' AND state = 'done' AND undo IS NULL AND why = '') ORDER BY done_at DESC, id")? {
         let mine: Vec<&ShelfRow> = s.ids.iter().filter_map(|id| rows.get(id)).collect();
@@ -825,7 +825,7 @@ mod tests {
     use super::*;
 
     fn row() -> ShelfRow {
-        ShelfRow { id: 9, library_id: 1, media: Media::Book, name: String::new(), files: vec![], size: 0, meta: Meta::default(), candidates: vec![], state: "sure".into(), shown: None, unseen: false }
+        ShelfRow { id: 9, library_id: 1, media: Media::Book, name: String::new(), files: vec![], size: 0, meta: Meta::default(), candidates: vec![], state: "sure".into(), shown: None, unseen: false, art: String::new(), art_at: Default::default(), art_tag: String::new() }
     }
 
     #[test]

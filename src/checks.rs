@@ -243,7 +243,7 @@ mod tests {
         Meta { title: title.into(), authors: Some(author.to_owned()).filter(|a| !a.is_empty()).into_iter().collect(), series: series.into(), number: number.into(), ..Meta::default() }
     }
     fn row(id: i64, meta: Meta, size: u64, path: &str) -> ShelfRow {
-        ShelfRow { id, library_id: 1, media: Media::Book, name: String::new(), files: vec![WorkFile { path: path.into(), size }], size, meta, candidates: vec![], state: "sure".into(), shown: None, unseen: false }
+        ShelfRow { id, library_id: 1, media: Media::Book, name: String::new(), files: vec![WorkFile { path: path.into(), size }], size, meta, candidates: vec![], state: "sure".into(), shown: None, unseen: false, art: String::new(), art_at: Default::default(), art_tag: String::new() }
     }
 
     #[test]

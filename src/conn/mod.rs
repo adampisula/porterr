@@ -8,6 +8,7 @@ mod notify;
 mod qbittorrent;
 mod tandem;
 
+use crate::art::{Found, Places};
 use crate::db::Pick;
 use crate::deliver::Progress;
 use crate::media::{Media, Meta, Shelved, Work};
@@ -238,6 +239,8 @@ pub trait Library: Send + Sync {
     /// Takes a listed work out. Returns what `undo` needs, or nothing when it is gone for good.
     async fn discard(&self, work: &Work, mark: &str) -> Result<Option<Value>>;
     async fn undo(&self, done: &Value) -> Result<()>;
+    /// The cover, from the places that `list` gave. `had` is the mark of the one Porterr has, if any.
+    async fn cover(&self, at: &[String], had: &str) -> Result<Found>;
     /// Drops what `undo` would have needed.
     async fn forget(&self, _done: &Value) {}
 }
@@ -276,6 +279,7 @@ pub struct Held {
     pub shown: Option<Meta>,
     /// Whether they are in its folder, but the app doesn't know them.
     pub unseen: bool,
+    pub cover: Places,
 }
 
 #[derive(Debug, Clone)]
@@ -404,6 +408,25 @@ impl Settings {
 /// some of them carry a secret.
 pub async fn send(who: &str, r: reqwest::RequestBuilder) -> Result<reqwest::Response> {
     check(who, r.send().await).await
+}
+
+/// A cover from an app. Nothing when it has none any more.
+pub async fn send_cover(who: &str, r: reqwest::RequestBuilder, had: &str) -> Result<Found> {
+    let r = if had.is_empty() { r } else { r.header("if-none-match", had) };
+    let r = r.send().await;
+    match r.as_ref().map(|r| r.status().as_u16()) {
+        Ok(304) => return Ok(Found::Same),
+        Ok(404) => return Ok(Found::None),
+        _ => {}
+    }
+    let mut r = check(who, r).await?;
+    let mark = r.headers().get("etag").and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned();
+    let mut out = vec![];
+    while let Some(c) = r.chunk().await.with_context(|| format!("{who} stopped in the middle of a cover"))? {
+        out.extend_from_slice(&c);
+        anyhow::ensure!(out.len() < 40 << 20, "The cover is too large.");
+    }
+    Ok(Found::New(out, mark))
 }
 
 pub async fn check(who: &str, r: reqwest::Result<reqwest::Response>) -> Result<reqwest::Response> {

@@ -1,4 +1,5 @@
-use super::{Delivery, Held, Home, Input, Kind, Library, Open, Took, Type, field, send};
+use super::{Delivery, Held, Home, Input, Kind, Library, Open, Took, Type, field, send, send_cover};
+use crate::art::{Found, Places};
 use crate::deliver::inside;
 use crate::media::{self, Media, Meta, Shelved, Work, WorkFile};
 use anyhow::{Context, Result, bail, ensure};
@@ -277,6 +278,10 @@ impl Library for Tandem {
         send("Tandem", self.http.delete(format!("{}/api/v1/books/{}", self.url, id(work)?)).bearer_auth(&self.key)).await?;
         Ok(None)
     }
+    async fn cover(&self, at: &[String], had: &str) -> Result<Found> {
+        let Some(at) = at.first() else { return Ok(Found::None) };
+        send_cover("Tandem", self.http.get(format!("{}{at}", self.url)).bearer_auth(&self.key), had).await
+    }
     async fn undo(&self, done: &Value) -> Result<()> {
         self.patch(done["book"].as_str().context("no book")?, &done["details"]).await
     }
@@ -292,10 +297,12 @@ impl Library for Tandem {
             if id.is_empty() || meta.title.is_empty() {
                 continue;
             }
+            // Its list says whether there is one, but not when it changes.
+            let cover = Places { at: b["cover_url"].as_str().filter(|u| u.starts_with("/api/")).map(str::to_owned).into_iter().collect(), tag: String::new() };
             for (media, end) in [(Media::Book, "epub"), (Media::Audiobook, "m4b")] {
                 if if media == Media::Book { ours.contains(&media) } else { recordings && b["has_audiobook"] == true } {
                     let work = Work { name: meta.title.clone(), files: vec![WorkFile { path: format!("{id}/{}.{end}", crate::layout::clean(&meta.title)), size: 0 }] };
-                    out.push(Held { shelved: Shelved { media, key: id.to_owned(), work }, meta: Some(meta.clone()), shown: None, unseen: false });
+                    out.push(Held { shelved: Shelved { media, key: id.to_owned(), work }, meta: Some(meta.clone()), shown: None, unseen: false, cover: cover.clone() });
                 }
             }
         }

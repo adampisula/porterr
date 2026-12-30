@@ -190,6 +190,11 @@ fn same(a: &Meta, b: &Meta) -> bool {
     titles(&a.title, &b.title) > 0.95 && (a.authors.is_empty() || b.authors.is_empty() || authors(&a.authors, &b.authors) > 0.85)
 }
 
+/// Whether two lists of authors have one in common, however the name is written.
+pub fn share_author(a: &Meta, b: &Meta) -> bool {
+    authors(&a.authors, &b.authors) >= 0.85
+}
+
 /// Whether two entries of a library may be one work, spelled in different ways. “Dune” and “Dune Messiah” are not.
 pub fn twins(a: &Meta, b: &Meta) -> bool {
     let numbers = a.number.is_empty() || b.number.is_empty() || a.number == b.number || plain(&a.series) != plain(&b.series);

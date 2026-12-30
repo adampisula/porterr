@@ -2,6 +2,7 @@
 //! nothing in it. Sending something makes an item, which then goes the way a download goes.
 
 use crate::api::App;
+use crate::art::{self, Found, Places};
 use crate::conn::{Kind, Library};
 use crate::db::{self, Conn, DeliveryRow, Item, ShelfRow, WorkRow};
 use crate::deliver;
@@ -50,6 +51,10 @@ impl App {
     pub fn read_all(&self) {
         self.read_again(self.db.active(Kind::Library, None).unwrap_or_default().into_iter().map(|c| c.id));
     }
+    /// Where small copies of covers are kept.
+    pub fn covers(&self) -> PathBuf {
+        self.data.join("covers")
+    }
     pub fn shelf_changed(&self) {
         self.shelf.version.fetch_add(1, Ordering::Relaxed);
         self.changed();
@@ -80,6 +85,14 @@ pub async fn run(app: Arc<App>) {
             }
             app.shelf_changed();
             continue;
+        }
+        match covers(&app).await {
+            Ok(true) => {
+                app.shelf_changed();
+                continue;
+            }
+            Ok(false) => {}
+            Err(e) => warn!("covers: {e:#}"),
         }
         // One at a time, to go easy on the lookups.
         if let Some(row) = app.db.shelf("state = 'new' ORDER BY shelf.id LIMIT 1", &[]).ok().and_then(|mut r| r.pop()) {
@@ -125,6 +138,7 @@ async fn read(app: &Arc<App>, id: i64) -> Result<()> {
         let row = match before.remove(&(media.word().to_owned(), h.shelved.key.clone())) {
             Some((row, state)) => {
                 t.execute("UPDATE shelf SET name = ?2, files = ?3, size = ?4, shown = COALESCE(?5, shown), unseen = ?6, gone_at = NULL WHERE id = ?1", params![row, w.name, db::text(&w.files), size as i64, h.shown.as_ref().map(db::text), h.unseen])?;
+                look(&t, row, &h.cover)?;
                 if state == "set" && h.meta.is_none() {
                     continue;
                 }
@@ -133,7 +147,9 @@ async fn read(app: &Arc<App>, id: i64) -> Result<()> {
             None => {
                 let guess = media::guess(w, media);
                 t.execute("INSERT INTO shelf (library_id, media, key, name, files, size, meta, state, shown, unseen) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'new', ?8, ?9)", params![id, media.word(), h.shelved.key, w.name, db::text(&w.files), size as i64, db::text(&guess), h.shown.as_ref().map(db::text), h.unseen])?;
-                t.last_insert_rowid()
+                let row = t.last_insert_rowid();
+                look(&t, row, &h.cover)?;
+                row
             }
         };
         if let Some(m) = said {
@@ -146,8 +162,66 @@ async fn read(app: &Arc<App>, id: i64) -> Result<()> {
     }
     t.execute("DELETE FROM shelf WHERE gone_at < ?1", [now - 30 * 86_400_000])?;
     t.commit()?;
+    let used: HashSet<String> = c.prepare("SELECT DISTINCT art FROM shelf")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    drop(c);
+    for f in std::fs::read_dir(app.covers()).into_iter().flatten().flatten() {
+        if !used.contains(&*f.file_name().to_string_lossy()) {
+            let _ = std::fs::remove_file(f.path());
+        }
+    }
     info!("{} holds {} titles", conn.name, held.len());
     Ok(())
+}
+
+/// Notes where a cover may be, and whether Porterr has to look there again.
+fn look(c: &rusqlite::Connection, row: i64, at: &Places) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE shelf SET art_at = ?2, art = CASE WHEN ?4 THEN art ELSE '' END, art_tag = CASE WHEN ?4 THEN art_tag ELSE '' END, art_due = ?4 AND (?3 = '' OR ?3 != art_tag) WHERE id = ?1",
+        params![row, db::text(at), at.tag, !at.at.is_empty()],
+    )
+}
+
+/// Gets the next few covers. Returns whether there were any to get.
+async fn covers(app: &Arc<App>) -> Result<bool> {
+    let due = app.db.shelf("art_due ORDER BY shelf.id LIMIT 12", &[])?;
+    for r in &due {
+        let had = if r.art.is_empty() || !app.covers().join(&r.art).is_file() { "" } else { &r.art_tag };
+        match cover(app, r, had).await {
+            Ok(Some((art, tag))) => app.db.lock().execute("UPDATE shelf SET art = ?2, art_tag = ?3, art_due = 0 WHERE id = ?1", params![r.id, art, tag])?,
+            Ok(None) => app.db.lock().execute("UPDATE shelf SET art_due = 0 WHERE id = ?1", [r.id])?,
+            // Tried again when the library is read the next time. Until then an older one will do.
+            Err(e) => {
+                warn!("the cover of “{}”: {e:#}", r.meta.title);
+                app.db.lock().execute("UPDATE shelf SET art_due = 0 WHERE id = ?1", [r.id])?
+            }
+        };
+    }
+    Ok(!due.is_empty())
+}
+/// Its name and mark, or nothing when it is the one Porterr has. The name is empty when there is none.
+async fn cover(app: &Arc<App>, r: &ShelfRow, had: &str) -> Result<Option<(String, String)>> {
+    let library = app.library(r.library_id)?;
+    let (bytes, tag) = match tokio::time::timeout(Duration::from_secs(60), library.cover(&r.art_at.at, had)).await.context("It took too long.")?? {
+        Found::Same => return Ok(None),
+        Found::None => return Ok(Some((String::new(), r.art_at.tag.clone()))),
+        Found::New(b, tag) => (b, if r.art_at.tag.is_empty() { tag } else { r.art_at.tag.clone() }),
+    };
+    let folder = app.covers();
+    let (title, kept) = (r.meta.title.clone(), tag.clone());
+    tokio::task::spawn_blocking(move || {
+        let small = match art::small(&bytes) {
+            Ok(s) => s,
+            // Looking again would not change that.
+            Err(e) => {
+                warn!("the cover of “{title}” can’t be shown: {e:#}");
+                return Ok(Some((String::new(), kept)));
+            }
+        };
+        let name = art::name(&small);
+        std::fs::create_dir_all(&folder)?;
+        std::fs::write(folder.join(&name), small).context("Porterr can’t keep covers in its folder")?;
+        Ok(Some((name, kept)))
+    }).await?
 }
 
 /// What Porterr itself put into a library, by path.
@@ -191,6 +265,64 @@ pub fn group(media: Media, m: &Meta) -> String {
     // Comics are series, and their lookups disagree on whom to name.
     let author = if media == Media::Comic { String::new() } else { m.authors.first().map(|a| media::plain(a)).unwrap_or_default() };
     format!("{}|{title}|{author}", media.word())
+}
+
+/// Which rows are one title for a person, whatever library they are in and whether they are read or
+/// heard. Gives each row the id of the first one of its title.
+pub fn titles(rows: &[ShelfRow]) -> Vec<i64> {
+    let mut names: BTreeMap<(bool, String), BTreeMap<String, Vec<usize>>> = BTreeMap::new();
+    for (n, r) in rows.iter().enumerate() {
+        // Comics are series. The novel of the same name is something else.
+        let comic = r.media == Media::Comic;
+        let (head, tail) = if comic { (media::plain(&r.meta.title), String::new()) } else { media::bare(&r.meta.title) };
+        names.entry((comic, head)).or_default().entry(tail).or_default().push(n);
+    }
+    let mut out: Vec<i64> = rows.iter().map(|r| r.id).collect();
+    let mut join = |mine: &[usize]| {
+        let first = mine.iter().map(|n| rows[*n].id).min().unwrap_or_default();
+        mine.iter().for_each(|n| out[*n] = first);
+    };
+    for ((comic, _), mut tails) in names {
+        if comic {
+            tails.values().for_each(|t| join(t));
+            continue;
+        }
+        // “Dune: Book One in the Dune Chronicles” is “Dune”, unless there is a “Book Two” as well.
+        let placed: Vec<String> = tails.keys().filter(|t| media::says_place(t)).cloned().collect();
+        if let [one] = placed.as_slice() && let Some(more) = tails.remove(one) {
+            tails.entry(String::new()).or_default().extend(more);
+        }
+        // “Sapiens” is “Sapiens: A Brief History of Humankind”, as long as that is the only one that
+        // goes on, no library has both, and they aren’t different parts of a series.
+        if tails.len() == 2 && let Some(short) = tails.remove("") {
+            let place = |n: &usize| (rows[*n].library_id, rows[*n].media);
+            let (tail, mut long) = tails.pop_first().expect("two");
+            let other = |n: &usize, m: &usize| place(n) == place(m) || { let (a, b) = (&rows[*n].meta.number, &rows[*m].meta.number); !a.is_empty() && !b.is_empty() && a != b };
+            if short.iter().any(|n| long.iter().any(|m| other(n, m))) {
+                tails.insert(String::new(), short);
+            } else {
+                long.extend(short);
+            }
+            tails.insert(tail, long);
+        }
+        for same in tails.into_values() {
+            let (known, unknown): (Vec<usize>, Vec<usize>) = same.into_iter().partition(|n| !rows[*n].meta.authors.is_empty());
+            let mut by: Vec<Vec<usize>> = vec![];
+            for n in known {
+                match by.iter_mut().find(|b| b.iter().any(|m| matcher::share_author(&rows[*m].meta, &rows[n].meta))) {
+                    Some(b) => b.push(n),
+                    None => by.push(vec![n]),
+                }
+            }
+            // Without an author it can only be told when there is one to choose from.
+            match by.as_mut_slice() {
+                [one] => one.extend(unknown),
+                _ => by.push(unknown),
+            }
+            by.iter().for_each(|b| join(b));
+        }
+    }
+    out
 }
 
 // ---- from one library to others ----
@@ -281,7 +413,7 @@ fn plan(app: &App, o: &Order, row: ShelfRow, libraries: &[Conn], held: &HashSet<
 pub fn preview(app: &App, o: &Order) -> Result<Vec<Value>> {
     Ok(plans(app, o)?.into_iter().map(|p| {
         let to: Vec<_> = p.to.iter().map(|(c, paths)| json!({ "library_id": c.id, "name": c.name, "label": c.label, "paths": paths })).collect();
-        json!({ "id": p.row.id, "title": p.meta.as_ref().unwrap_or(&p.row.meta).title, "asks": p.meta.is_none(), "to": to, "there": p.there, "stays": p.stays, "not": p.not })
+        json!({ "id": p.row.id, "media": p.row.media, "title": p.meta.as_ref().unwrap_or(&p.row.meta).title, "asks": p.meta.is_none(), "to": to, "there": p.there, "stays": p.stays, "not": p.not })
     }).collect())
 }
 
@@ -424,6 +556,25 @@ mod tests {
         assert_ne!(group(Media::Book, &m("Dune", "Frank Herbert")), group(Media::Book, &m("Dune", "Brian Herbert")));
         assert_ne!(group(Media::Book, &m("Dune", "Frank Herbert")), group(Media::Audiobook, &m("Dune", "Frank Herbert")));
         assert_eq!(group(Media::Comic, &m("Berserk", "A")), group(Media::Comic, &m("BERSERK", "B")));
+    }
+    #[test]
+    fn combines_titles() {
+        let r = |id: i64, library_id: i64, media: Media, t: &str, a: &str| ShelfRow {
+            id, library_id, media, name: String::new(), files: vec![], size: 0, meta: Meta { title: t.into(), authors: Some(a.to_owned()).filter(|a| !a.is_empty()).into_iter().collect(), ..Meta::default() },
+            candidates: vec![], state: "sure".into(), shown: None, unseen: false, art: String::new(), art_at: Places::default(), art_tag: String::new(),
+        };
+        use Media::{Audiobook as A, Book as B, Comic as C};
+        let go = |rows: &[ShelfRow]| titles(rows);
+        assert_eq!(go(&[r(1, 1, B, "Dune", "Frank Herbert"), r(2, 1, A, "Dune", "Frank Herbert"), r(3, 2, A, "Dune (Unabridged)", "Herbert Frank"), r(4, 1, B, "Dune Messiah", "Frank Herbert"), r(5, 3, C, "Dune", "Frank Herbert"), r(6, 2, B, "dune", "")]), [1, 1, 1, 4, 5, 1]);
+        assert_eq!(go(&[r(1, 1, B, "Emma", "Jane Austen"), r(2, 2, B, "Emma", "Ann Other"), r(3, 3, B, "Emma", "")]), [1, 2, 3], "the third could be either");
+        assert_eq!(go(&[r(1, 1, B, "Sapiens", "Yuval Noah Harari"), r(2, 2, A, "Sapiens: A Brief History of Humankind", "Yuval Noah Harari")]), [1, 1]);
+        assert_eq!(go(&[r(1, 1, B, "Dune: House Atreides", "Brian Herbert"), r(2, 1, B, "Dune: House Harkonnen", "Brian Herbert"), r(3, 2, B, "Dune", "Frank Herbert")]), [1, 2, 3]);
+        assert_eq!(go(&[r(1, 1, B, "Dune", "Frank Herbert"), r(2, 1, B, "Dune: House Atreides", "Brian Herbert"), r(3, 2, A, "Dune: House Atreides", "Brian Herbert")]), [1, 2, 2]);
+        assert_eq!(go(&[r(1, 1, B, "Dune", "Frank Herbert"), r(2, 2, A, "Dune: House Atreides", "Brian Herbert")]), [1, 2], "another author");
+        let long = "Dune: Book One in the Dune Chronicles";
+        assert_eq!(go(&[r(1, 1, B, "Dune", "Frank Herbert"), r(2, 1, B, "Dune: House Atreides", "Brian Herbert"), r(3, 1, B, long, "Frank Herbert")]), [1, 2, 1]);
+        assert_eq!(go(&[r(1, 1, B, "Dawn", "A B"), r(2, 1, B, "Dawn: Book One of Night", "A B"), r(3, 1, B, "Dawn: Book Two of Night", "A B")]), [1, 2, 3], "they are two books");
+        assert!(go(&[]).is_empty());
     }
     #[test]
     fn deletes_only_what_was_compared() {

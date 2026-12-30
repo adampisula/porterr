@@ -3,7 +3,7 @@
 
     cargo build && python3 tests/e2e.py
 """
-import hashlib, io, json, os, pathlib, re, shutil, struct, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request, uuid, zipfile
+import hashlib, io, json, os, pathlib, re, shutil, struct, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request, uuid, zipfile, zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -41,6 +41,11 @@ def epub(title, author):
     return b.getvalue()
 
 
+def png(w, h, shade):
+    part = lambda k, d: struct.pack(">I", len(d)) + k + d + struct.pack(">I", zlib.crc32(k + d))
+    return b"\x89PNG\r\n\x1a\n" + part(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 0, 0, 0, 0)) + part(b"IDAT", zlib.compress((b"\0" + bytes([shade]) * w) * h)) + part(b"IEND", b"")
+
+
 def wav(seconds):
     n = seconds * 100
     return b"RIFF" + struct.pack("<I", 36 + n) + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 1, 100, 100, 1, 8) + b"data" + struct.pack("<I", n) + b"\x80" * n
@@ -50,7 +55,7 @@ class Fake(BaseHTTPRequestHandler):
     """qBittorrent, Audiobookshelf, Kavita, Stump, Tandem and ntfy at once."""
     torrents, seen, down, tandem_ok, logins, books = {}, [], False, False, 0, {}
     extra, imports, lose, abs_items, said, asked, model_down = {}, {}, False, {}, [], [], False
-    api, exports, unscanned, catalogue = "1.10.0", {}, {}, []
+    api, exports, unscanned, catalogue, covers = "1.10.0", {}, {}, [], {}
 
     def log_message(self, *a): pass
 
@@ -108,10 +113,11 @@ class Fake(BaseHTTPRequestHandler):
             if e and e["state"] == "running": e.update(state="done", bytes=7, file_url=f"/api/v1/books/{m[1]}/exports/ex_1/file")
             return self.answer(200, {"exports": [shown] if e else [], "voices": [{"profile_id": "p_tts", "name": "Amy"}, {"profile_id": "p_ab", "name": "Read by Bo"}]})
         if p == "/v1/models": return self.answer(200, {"data": [{"id": "m"}]})
-        if p == "/api/libraries/l1/items": return self.answer(200, {"results": [{"id": i, "relPath": x["relPath"], "media": {"metadata": {"title": x["metadata"]["title"], "authorName": ", ".join(a["name"] for a in x["metadata"]["authors"]), "seriesName": ", ".join(f"{s['name']} #{s['sequence']}" for s in x["metadata"]["series"])}}} for i, x in c.abs_items.items()]})
+        if p == "/api/libraries/l1/items": return self.answer(200, {"results": [{"id": i, "relPath": x["relPath"], "media": {"metadata": {"title": x["metadata"]["title"], "authorName": ", ".join(a["name"] for a in x["metadata"]["authors"]), "seriesName": ", ".join(f"{s['name']} #{s['sequence']}" for s in x["metadata"]["series"])}, "coverPath": "/metadata/c.png" if i in c.covers else None}} for i, x in c.abs_items.items()]})
         if p.startswith("/api/items/"):
             i = p.split("/")[3]
             if i not in c.abs_items: return self.answer(404)
+            if p.endswith("/cover"): return self.answer(200, c.covers[i]) if i in c.covers else self.answer(404)
             if self.command == "DELETE": del c.abs_items[i]; return self.answer(200)
             if self.command == "PATCH": c.abs_items[i]["metadata"].update(json.loads(body)["metadata"])
             return self.answer(200, {"id": i, "media": {"metadata": c.abs_items[i]["metadata"]}})
@@ -130,13 +136,17 @@ class Fake(BaseHTTPRequestHandler):
         if p == "/api/libraries": return self.answer(200, {"libraries": [{"id": "l1", "name": "Audiobooks"}, {"id": "l2", "name": "Podcasts"}]})
         if p == "/api/v1/books":
             if not c.tandem_ok: return self.answer(401, {"error": "no"})
-            return self.answer(201 if self.command == "POST" else 200, {"books": [{"id": i, "title": t, "author": a, "status": "ready", "series": None, "year": 1815, "language": "en", "est_duration_ms": 40_000, "has_audiobook": i in c.imports, **c.extra.get(i, {})} for i, (t, a, _) in c.books.items()]})
+            return self.answer(201 if self.command == "POST" else 200, {"books": [{"id": i, "title": t, "author": a, "status": "ready", "series": None, "year": 1815, "language": "en", "est_duration_ms": 40_000, "has_audiobook": i in c.imports, "cover_url": f"/api/v1/books/{i}/cover" if i in c.covers else None, **c.extra.get(i, {})} for i, (t, a, _) in c.books.items()]})
         if p.startswith("/api/v1/books/") and self.command == "PATCH": return self.answer(405)
         if p.startswith("/api/v1/admin/books/") and self.command == "PATCH":
             old = c.books[p.split("/")[5]]; new = json.loads(body)
             c.books[p.split("/")[5]] = (new.get("title", old[0]), new.get("author", old[1]), old[2])
             c.extra.setdefault(p.split("/")[5], {}).update({x: new[x] for x in ("series", "series_index", "year") if x in new}); return self.answer(200)
         if p.startswith("/api/v1/books/") and self.command == "DELETE": return self.answer(204 if c.books.pop(p.split("/")[4], None) else 404)
+        if (m := re.fullmatch(r"/api/v1/books/(\w+)/cover", p)) and m[1] in c.covers:
+            if self.headers.get("authorization") != "Bearer k": return self.answer(401)
+            mark = f'"{zlib.crc32(c.covers[m[1]])}"'
+            return self.answer(304) if self.headers.get("if-none-match") == mark else self.answer(200, c.covers[m[1]], [("etag", mark)])
         if re.fullmatch(r"/api/v1/books/\w+/\w+", p): return self.answer(404)
         if p.startswith("/opds/books/"):
             if self.headers.get("authorization") != "Basic bWU6cHc=": return self.answer(401)
@@ -528,6 +538,7 @@ def exchange(F, me, bob, get, state, a, n):
     q = ok(me("GET", url)); assert q["homes"][0]["title"] == "Lamp", q
     ok(me("PUT", url, {"home": "b_lamp", "files": [x["path"] for x in q["recording"]["parts"] if x["on"]]})); state(i, "done"); assert Fake.imports["b_lamp"][0]["files"] == ["Lamp.wav"]
     moving(F, me, bob, get, state, a, n, lamp, find, send, settled)
+    covers(me, Client(me.base), a, n, settled)
     # What Audiobookshelf hasn't scanned is said to be so, and a scan settles it
     for p in (LIB / "abs/Andy Weir").rglob("*.mp3"): os.utime(p, (1e9, 1e9))
     Fake.abs_items = {"li_0": {"relPath": "Frank Herbert/Dune", "metadata": {"title": "Dune", "authors": [{"name": "Frank Herbert"}], "series": []}}}
@@ -577,6 +588,34 @@ def moving(F, me, bob, get, state, a, n, lamp, find, send, settled):
     assert not find("Lamp", n["id"], "book") and not [x for x in ok(me("GET", "/api/assist"))["suggestions"] if x["name"] and not x["undo"]]
     Fake.books["b_lamp"] = ("Lamp", "Bo Reed", b"")
     print("moving recordings and deleting ok")
+
+
+def covers(me, nobody, a, n, settled):
+    """One title for all its copies, with a cover from a library that has one."""
+    at = LIB / "abs/Bo Reed/Lamp"; mine = lambda: {(r["library_id"], r["media"]): r for r in settled() if r["title"] == "Lamp"}
+    def size(r):
+        code, body = me("GET", r["cover"]); assert code == 200 and body[:2] == b"\xff\xd8", (code, body[:20])
+        return struct.unpack(">HH", body[(i := body.index(b"\xff\xc0")) + 5:i + 9])[::-1]
+    Fake.books["b_lamp"] = ("Lamp", "Bo Reed", b""); Fake.imports["b_lamp"] = [{"id": "imp_z", "state": "done", "profile_id": "p_ab", "files": []}]
+    was = mine(); assert set(was) == {(a["id"], "audiobook"), (n["id"], "book"), (n["id"], "audiobook")} and len({r["group"] for r in was.values()}) == 1, was
+    assert not any(r["own"] for r in was.values()), was
+    # Tandem's own, made small
+    Fake.covers["b_lamp"] = png(800, 1200, 90); until("Tandem's cover is there", lambda: mine()[n["id"], "book"]["own"])
+    now = mine(); book = now[n["id"], "book"]; assert size(book) == (400, 600) and now[n["id"], "audiobook"]["cover"] == book["cover"] and not now[a["id"], "audiobook"]["own"], now
+    assert nobody("GET", book["cover"])[0] == 401 and me("GET", "/api/covers/..%2fporterr.db")[0] == 404
+    # Asked again, but only fetched when it is another one
+    Fake.covers["b_lamp"] = png(30, 40, 9); until("the new cover is there", lambda: size(mine()[n["id"], "book"]) == (30, 40))
+    # A picture beside the files, then the one Audiobookshelf has, then none again
+    (at / "cover.jpg").write_bytes(png(50, 50, 1)); until("the picture is there", lambda: mine()[a["id"], "audiobook"]["own"]); assert size(mine()[a["id"], "audiobook"]) == (50, 50)
+    Fake.abs_items["li_6"] = {"relPath": "Bo Reed/Lamp", "metadata": {"title": "Lamp", "authors": [{"name": "Bo Reed"}], "series": []}}; Fake.covers["li_6"] = png(60, 60, 1)
+    until("Audiobookshelf's is there", lambda: size(mine()[a["id"], "audiobook"]) == (60, 60))
+    Fake.covers.clear(); (at / "cover.jpg").unlink(); until("they are gone", lambda: not any(r["own"] for r in mine().values())); settled()
+    until("the copies are gone", lambda: settled() and not list((TMP / "data/covers").iterdir()))
+    del Fake.abs_items["li_6"]; Fake.imports.pop("b_lamp"); settled()
+    # The icon needs no sign-in
+    for name in ("icon", "icon-light", "icon-dark"):
+        with urllib.request.urlopen(f"{me.base}/{name}.svg") as r: assert r.headers["content-type"] == "image/svg+xml" and b"<svg" in r.read(200), name
+    print("covers ok")
 
 
 def assistant(F, me, bob, conn, a, k, n):

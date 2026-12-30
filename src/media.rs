@@ -144,6 +144,7 @@ pattern!(CHAPTER, r"(?i)(?:^|[\s,._-])(?:chapter|chap|ch|c|issue)\.?\s*(\d+(?:\.
 pattern!(TRAILING, r"\s(\d{1,4}(?:\.\d+)?)$");
 pattern!(SERIES_NO, r"(?i)^(.*?)[\s,#]*(?:book|vol\.?|volume|#)?\s*(\d+(?:\.\d+)?)$");
 pattern!(NUMBERED, r"(?i)^(.*?\w.*?)(?:[\s,:(\[-]+(book|volume|vol|part|no|nr)\.?\s*#?|[\s,:(\[]*(#)|[\s,(\[]+)\s*0*(\d{1,3}(?:\.\d+)?)[)\]]?$");
+pattern!(PLACE, r"^(?:the )?(?:(?:book|volume|vol|novel) (?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)|(?:first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth) (?:book|novel|volume)) (?:in|of) |\w.* book (?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)$");
 pattern!(LEADING, r"^\d{1,3}(?:\.\d+)?\s*[-._]\s+");
 pattern!(BY, r"(?i)^(.+?)\s+by\s+(.+)$");
 
@@ -343,6 +344,23 @@ pub fn unnumber(m: &mut Meta) {
     }
 }
 
+/// A title without what only some sources add to it, for telling whether two mean the same book:
+/// “The Hobbit (Unabridged)” and “Hobbit”. In front of a colon and behind it.
+pub fn bare(title: &str) -> (String, String) {
+    let s = PARENS.replace_all(&BRACKETS.replace_all(title, " "), " ").into_owned();
+    let s = if plain(&s).is_empty() { title.to_owned() } else { s };
+    let (head, tail) = s.split_once(": ").unwrap_or((&s, ""));
+    let head = plain(head);
+    let head = ["the ", "a ", "an "].iter().find_map(|a| head.strip_prefix(a)).unwrap_or(&head).to_owned();
+    let tail = plain(tail);
+    (head, if matches!(tail.as_str(), "a novel" | "the novel" | "unabridged") { String::new() } else { tail })
+}
+
+/// Whether what follows a title only says where it is in its series: “Book One in the Dune Chronicles”.
+pub fn says_place(tail: &str) -> bool {
+    PLACE.is_match(tail)
+}
+
 fn tidy(s: &str) -> String {
     let s = NOISE.replace_all(s, " ");
     s.split_whitespace().collect::<Vec<_>>().join(" ").trim_matches([' ', '-', ',', '.', '_']).to_owned()
@@ -414,12 +432,25 @@ pub fn comic(name: &str) -> Comic {
 
 // ---- tags inside files ----
 
-fn from_zip(path: &Path, pick: impl Fn(&str) -> bool) -> Option<String> {
+/// One file out of an archive, up to a limit.
+pub fn from_zip(path: &Path, limit: u64, pick: impl Fn(&str) -> bool) -> Option<Vec<u8>> {
     let mut z = zip::ZipArchive::new(std::fs::File::open(path).ok()?).ok()?;
     let name = z.file_names().flatten().find(|n| pick(n))?.into_owned();
     let mut out = vec![];
-    z.by_name(&name).ok()?.take(4 << 20).read_to_end(&mut out).ok()?;
+    z.by_name(&name).ok()?.take(limit).read_to_end(&mut out).ok()?;
+    Some(out)
+}
+pub fn zip_names(path: &Path) -> Option<Vec<String>> {
+    let z = zip::ZipArchive::new(std::fs::File::open(path).ok()?).ok()?;
+    Some(z.file_names().flatten().map(|n| n.into_owned()).collect())
+}
+fn text_from_zip(path: &Path, pick: impl Fn(&str) -> bool) -> Option<String> {
+    let out = from_zip(path, 4 << 20, pick)?;
     Some(String::from_utf8_lossy(&out).trim_start_matches('\u{feff}').to_owned())
+}
+/// For sorting names with numbers in them: “2” comes before “10”.
+pub fn in_order(name: &str) -> String {
+    DIGITS.replace_all(&name.to_lowercase(), |c: &regex::Captures| format!("{:0>12}", &c[0])).into_owned()
 }
 
 pub fn parse_xml(s: &str) -> Option<roxmltree::Document<'_>> {
@@ -430,10 +461,15 @@ fn year_of(s: &str) -> String {
     s.get(..4).filter(|y| YEAR.is_match(y)).unwrap_or_default().to_owned()
 }
 
-pub fn epub(path: &Path) -> Option<Meta> {
-    let container = from_zip(path, |n| n == "META-INF/container.xml")?;
+/// Where an e-book describes itself, and what it says there.
+pub fn package(path: &Path) -> Option<(String, String)> {
+    let container = text_from_zip(path, |n| n == "META-INF/container.xml")?;
     let opf = parse_xml(&container)?.descendants().find(|n| n.has_tag_name_local("rootfile"))?.attribute("full-path")?.to_owned();
-    let text = from_zip(path, |n| n == opf)?;
+    let text = text_from_zip(path, |n| n == opf)?;
+    Some((opf, text))
+}
+pub fn epub(path: &Path) -> Option<Meta> {
+    let (_, text) = package(path)?;
     let doc = parse_xml(&text)?;
     let all = |tag: &str| doc.descendants().filter(|n| n.has_tag_name_local(tag)).filter_map(|n| n.text()).map(|t| t.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|t| !t.is_empty()).collect::<Vec<_>>();
     let named = |name: &str| doc.descendants().find(|n| n.attribute("name") == Some(name)).and_then(|n| n.attribute("content")).unwrap_or_default().to_owned();
@@ -471,7 +507,7 @@ impl LocalName for roxmltree::Node<'_, '_> {
 }
 
 fn comic_info(path: &Path) -> Option<Meta> {
-    let text = from_zip(path, |n| n.eq_ignore_ascii_case("ComicInfo.xml"))?;
+    let text = text_from_zip(path, |n| n.eq_ignore_ascii_case("ComicInfo.xml"))?;
     let doc = parse_xml(&text)?;
     let get = |tag: &str| doc.descendants().find(|n| n.has_tag_name_local(tag)).and_then(|n| n.text()).unwrap_or_default().trim().to_owned();
     let title = Some(get("Series")).filter(|s| !s.is_empty()).or(Some(get("Title")).filter(|s| !s.is_empty()))?;

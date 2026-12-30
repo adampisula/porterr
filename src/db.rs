@@ -1,3 +1,4 @@
+use crate::art::Places;
 use crate::conn::{self, Kind, Settings};
 use crate::matcher::Candidate;
 use crate::media::{Media, Meta, WorkFile};
@@ -56,6 +57,14 @@ const SCHEMA_4: &str = "
 ALTER TABLE shelf ADD COLUMN shown TEXT;
 ALTER TABLE shelf ADD COLUMN unseen INTEGER NOT NULL DEFAULT 0;
 UPDATE shelf SET state = 'new' WHERE state IN ('sure', 'unsure');
+";
+
+/// Covers, as the libraries have them.
+const SCHEMA_5: &str = "
+ALTER TABLE shelf ADD COLUMN art TEXT NOT NULL DEFAULT '';
+ALTER TABLE shelf ADD COLUMN art_at TEXT NOT NULL DEFAULT '{}';
+ALTER TABLE shelf ADD COLUMN art_tag TEXT NOT NULL DEFAULT '';
+ALTER TABLE shelf ADD COLUMN art_due INTEGER NOT NULL DEFAULT 0;
 ";
 
 pub struct Db(Mutex<Connection>);
@@ -128,8 +137,18 @@ pub struct ShelfRow {
     pub shown: Option<Meta>,
     /// Whether the app hasn't noticed these files in its folder.
     pub unseen: bool,
+    /// The cover that the library has, by the name Porterr keeps it under. Empty when it has none.
+    pub art: String,
+    #[serde(skip)]
+    pub art_at: Places,
+    #[serde(skip)]
+    pub art_tag: String,
 }
 impl ShelfRow {
+    /// Address of a cover: the one the library has, or else the one a lookup found.
+    pub fn cover(&self) -> String {
+        if self.art.is_empty() { self.meta.cover.clone() } else { format!("/api/covers/{}", self.art) }
+    }
     /// The details that people see in the app now.
     pub fn current(&self) -> &Meta {
         self.shown.as_ref().filter(|m| !m.title.is_empty()).unwrap_or(&self.meta)
@@ -226,7 +245,7 @@ fn work_row(r: &Row) -> rusqlite::Result<WorkRow> {
     Ok(WorkRow { id: r.get("id")?, name: r.get("name")?, files: json(r.get("files")?), candidates: json(r.get("candidates")?), meta: r.get::<_, Option<String>>("meta")?.and_then(|s| serde_json::from_str(&s).ok()), state: r.get("state")?, recording: r.get::<_, Option<String>>("recording")?.and_then(|s| serde_json::from_str(&s).ok()) })
 }
 fn shelf_row(r: &Row) -> rusqlite::Result<ShelfRow> {
-    Ok(ShelfRow { id: r.get("id")?, library_id: r.get("library_id")?, media: Media::parse(&r.get::<_, String>("media")?).unwrap_or(Media::Book), name: r.get("name")?, files: json(r.get("files")?), size: r.get::<_, i64>("size")? as u64, meta: json(r.get("meta")?), candidates: json(r.get("candidates")?), state: r.get("state")?, shown: r.get::<_, Option<String>>("shown")?.and_then(|s| serde_json::from_str(&s).ok()), unseen: r.get("unseen")? })
+    Ok(ShelfRow { id: r.get("id")?, library_id: r.get("library_id")?, media: Media::parse(&r.get::<_, String>("media")?).unwrap_or(Media::Book), name: r.get("name")?, files: json(r.get("files")?), size: r.get::<_, i64>("size")? as u64, meta: json(r.get("meta")?), candidates: json(r.get("candidates")?), state: r.get("state")?, shown: r.get::<_, Option<String>>("shown")?.and_then(|s| serde_json::from_str(&s).ok()), unseen: r.get("unseen")?, art: r.get("art")?, art_at: json(r.get("art_at")?), art_tag: r.get("art_tag")? })
 }
 fn delivery_row(r: &Row) -> rusqlite::Result<DeliveryRow> {
     Ok(DeliveryRow { id: r.get("id")?, library_id: r.get("library_id")?, name: r.get("name")?, label: r.get("label")?, state: r.get("state")?, progress: r.get("progress")?, paths: json(r.get("paths")?), picks: json(r.get("picks")?), error: r.get("error")?, conflict: r.get("conflict")?, done_at: r.get("done_at")? })
@@ -241,10 +260,10 @@ impl Db {
             c.execute_batch(&format!("BEGIN; {SCHEMA} PRAGMA user_version = 1; COMMIT;"))?;
         }
         let before = path.with_extension(format!("v{version}.db"));
-        if (1..4).contains(&version) && !before.exists() {
+        if (1..5).contains(&version) && !before.exists() {
             c.execute("VACUUM INTO ?1", [before.display().to_string()])?;
         }
-        for (n, schema) in [(2, SCHEMA_2), (3, SCHEMA_3), (4, SCHEMA_4)] {
+        for (n, schema) in [(2, SCHEMA_2), (3, SCHEMA_3), (4, SCHEMA_4), (5, SCHEMA_5)] {
             if version < n {
                 c.execute_batch(&format!("BEGIN; {schema} PRAGMA user_version = {n}; COMMIT;"))?;
             }

@@ -1,7 +1,8 @@
 //! Libraries that are folders. The apps differ in their default layout and in how they are told
 //! that something new is there.
 
-use super::{Delivery, Field, Held, Input, Kind, Library, Open, Settings, Type, field, send};
+use super::{Delivery, Field, Held, Input, Kind, Library, Open, Settings, Type, field, send, send_cover};
+use crate::art::{self, Found};
 use crate::deliver;
 use crate::media::{self, ALL, Media, Meta, Work, shelve};
 use anyhow::{Context, Result, ensure};
@@ -74,6 +75,8 @@ struct AbsItem {
     id: String,
     at: String,
     meta: Meta,
+    /// The mark of its cover, if it has one.
+    cover: Option<String>,
 }
 fn abs_find<'a>(items: &'a [AbsItem], work: &Work) -> Option<&'a AbsItem> {
     // It sees the folder under another path, so compare the part below it.
@@ -159,7 +162,7 @@ impl Folder {
         let mut out = vec![];
         for library in self.libraries().await? {
             let v: Value = send("Audiobookshelf", self.abs(reqwest::Method::GET, &format!("libraries/{library}/items?limit=0&minified=1")).timeout(std::time::Duration::from_secs(120))).await?.json().await.context("Audiobookshelf sent an answer Porterr can’t read")?;
-            out.extend(v["results"].as_array().into_iter().flatten().filter(|i| i["isMissing"] != true).filter_map(|i| Some(AbsItem { id: i["id"].as_str()?.to_owned(), at: i["relPath"].as_str()?.trim_matches('/').to_owned(), meta: abs_meta(&i["media"]["metadata"]) })));
+            out.extend(v["results"].as_array().into_iter().flatten().filter(|i| i["isMissing"] != true).filter_map(|i| Some(AbsItem { id: i["id"].as_str()?.to_owned(), at: i["relPath"].as_str()?.trim_matches('/').to_owned(), meta: abs_meta(&i["media"]["metadata"]), cover: i["media"]["coverPath"].as_str().map(|c| format!("{c} {}", i["updatedAt"])) })));
         }
         Ok(out)
     }
@@ -271,12 +274,17 @@ impl Library for Folder {
     }
     async fn list(&self, media: &[Media], skip: &[PathBuf]) -> Result<Vec<Held>> {
         let (folder, skip, media) = (self.folder.clone(), skip.to_owned(), media.to_owned());
-        let mut held: Vec<Held> = tokio::task::spawn_blocking(move || anyhow::Ok(shelve(&deliver::walk(&folder, &skip)?, &media).into_iter().map(|shelved| Held { shelved, meta: None, shown: None, unseen: false }).collect())).await??;
+        let mut held: Vec<Held> = tokio::task::spawn_blocking(move || anyhow::Ok(shelve(&deliver::walk(&folder, &skip)?, &media).into_iter().map(|shelved| Held { cover: art::places(&folder, &shelved.work, shelved.media), shelved, meta: None, shown: None, unseen: false }).collect())).await??;
         if self.by_api() {
             match self.abs_items().await {
                 Ok(items) => {
                     for h in &mut held {
-                        h.shown = abs_find(&items, &h.shelved.work).map(|i| i.meta.clone());
+                        let Some(i) = abs_find(&items, &h.shelved.work) else { continue };
+                        h.shown = Some(i.meta.clone());
+                        if let Some(mark) = &i.cover {
+                            h.cover.at.insert(0, format!("/api/items/{}/cover?raw=1", i.id));
+                            h.cover.tag = format!("{mark} {}", h.cover.tag);
+                        }
                     }
                     // When it knows none of them, its library is another folder, and this says nothing.
                     if items.is_empty() || held.iter().any(|h| h.shown.is_some()) {
@@ -291,6 +299,21 @@ impl Library for Folder {
             }
         }
         Ok(held)
+    }
+    async fn cover(&self, at: &[String], _: &str) -> Result<Found> {
+        for at in at {
+            if at.starts_with('/') {
+                if let Found::New(b, _) = send_cover(self.name(), self.http.get(format!("{}{at}", self.url)).bearer_auth(&self.key), "").await? {
+                    return Ok(Found::New(b, String::new()));
+                }
+                continue;
+            }
+            let path = deliver::inside(&self.folder, at)?;
+            if let Some(b) = tokio::task::spawn_blocking(move || art::from_file(&path)).await? {
+                return Ok(Found::New(b, String::new()));
+            }
+        }
+        Ok(Found::None)
     }
     async fn fetch(&self, _: &Work, _: &Path) -> Result<PathBuf> {
         ensure!(self.folder.is_dir(), "The folder {} does not exist, or Porterr can’t see it.", self.folder.display());
@@ -477,7 +500,7 @@ mod tests {
 
     #[test]
     fn finds_what_audiobookshelf_lists() {
-        let item = |id: &str, at: &str| AbsItem { id: id.into(), at: at.into(), meta: Meta::default() };
+        let item = |id: &str, at: &str| AbsItem { id: id.into(), at: at.into(), meta: Meta::default(), cover: None };
         let items = [item("a", "Dune"), item("b", "Dune Messiah - Frank Herbert (M4B)"), item("c", "Dune_ Book One [B0].m4b"), item("d", "Dune/Two")];
         let find = |p: &str| abs_find(&items, &Work { name: String::new(), files: vec![media::WorkFile { path: p.into(), size: 1 }] }).map(|i| i.id.as_str());
         assert_eq!((find("Dune Messiah - Frank Herbert (M4B)/Dune Messiah.m4b"), find("Dune_ Book One [B0].m4b"), find("Dune/x.mp3"), find("Dune/Two/x.mp3")), (Some("b"), Some("c"), Some("a"), Some("d")));

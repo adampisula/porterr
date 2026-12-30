@@ -1,4 +1,5 @@
 mod api;
+mod art;
 mod assist;
 mod auth;
 mod checks;

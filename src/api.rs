@@ -123,6 +123,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/folders", get(folders))
         .route("/api/works/{id}/preview", post(preview))
         .route("/api/shelf", get(shelf))
+        .route("/api/covers/{name}", get(cover))
         .route("/api/shelf/{id}", get(shelved))
         .route("/api/shelf/read", post(read_shelf))
         .route("/api/shelf/scan/{library}", post(scan_shelf))
@@ -455,7 +456,17 @@ async fn search(State(app): State<Arc<App>>, _: User, Json(b): Json<Ask>) -> Api
 
 async fn shelf(State(app): State<Arc<App>>, _: User) -> Api<Json<Value>> {
     let rows = app.db.shelf("1 ORDER BY shelf.id", &[])?;
-    Ok(Json(rows.iter().map(|r| json!({ "id": r.id, "library_id": r.library_id, "media": r.media, "group": crate::shelf::group(r.media, &r.meta), "title": r.meta.title, "author": r.meta.authors.join(", "), "series": r.meta.series, "number": r.meta.number, "cover": r.meta.cover, "size": r.size, "files": r.files.len(), "state": r.state, "unseen": r.unseen })).collect()))
+    let groups = crate::shelf::titles(&rows);
+    Ok(Json(rows.iter().zip(groups).map(|(r, group)| json!({ "id": r.id, "library_id": r.library_id, "media": r.media, "group": group, "title": r.meta.title, "author": r.meta.authors.join(", "), "series": r.meta.series, "number": r.meta.number, "cover": r.cover(), "own": !r.art.is_empty(), "size": r.size, "files": r.files.len(), "state": r.state, "unseen": r.unseen })).collect()))
+}
+
+/// A cover that a library has. Its name is made of what is in it, so it never changes.
+async fn cover(State(app): State<Arc<App>>, _: User, Path(name): Path<String>) -> Api<Response> {
+    if name.is_empty() || !name.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err(missing());
+    }
+    let bytes = tokio::fs::read(app.covers().join(name)).await.map_err(|_| missing())?;
+    Ok(([(header::CONTENT_TYPE, "image/jpeg"), (header::CACHE_CONTROL, "private, max-age=31536000, immutable")], bytes).into_response())
 }
 
 async fn shelved(State(app): State<Arc<App>>, _: User, Path(id): Path<i64>) -> Api<Json<Value>> {

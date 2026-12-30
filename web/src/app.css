@@ -140,7 +140,7 @@ select.input { appearance: none; padding-right: 36px; background: var(--surface)
 .tag-pick { position: relative; z-index: 1; display: flex; align-items: center; gap: var(--s3); padding: var(--s2) 0 var(--s2) var(--s4); cursor: pointer; }
 .tag-pick .cover { width: 34px; } .tag-pick .cover[data-m='audiobook'] { width: 34px; margin-block: 8px; }
 button.tag-title { max-width: 100%; padding: 0; border: 0; background: none; text-align: left; }
-.shelf .stub { width: auto; min-width: 60px; padding: 0 var(--s2); font-size: 1.125rem; color: var(--ink); }
+.shelf .stub { width: auto; min-width: 60px; padding: 0 var(--s2); font-size: 1.125rem; color: var(--ink); } .stub-kinds { display: flex; gap: 6px; color: var(--mute); } .stub-kinds .i { width: 16px; height: 16px; }
 /* Stays in sight below a long list */
 .run { position: sticky; bottom: var(--s4); z-index: 2; margin-top: var(--s5); padding: var(--s3) var(--s4) var(--s4); border: 1px solid var(--line); border-radius: var(--r-xl); background: var(--surface); box-shadow: var(--pop); } .run .bar { height: 6px; border-radius: 3px; } .run .bar.busy div { animation: breathe 1s ease-in-out infinite alternate; }
 .bar-pick { position: sticky; bottom: var(--s4); z-index: 2; display: flex; align-items: center; gap: var(--s2); margin-top: var(--s4); padding: var(--s3) var(--s3) var(--s3) var(--s4); border: 1px solid var(--line); border-radius: var(--r-xl); background: var(--surface); box-shadow: var(--pop); }
@@ -148,7 +148,9 @@ button.tag-title { max-width: 100%; padding: 0; border: 0; background: none; tex
 @media (max-width: 680px) { .bar-pick, .run { bottom: calc(72px + env(safe-area-inset-bottom)); } .filters { grid-template-columns: minmax(0, 1fr); } .filters .seg { display: flex; } .filters .seg button { flex: 1; padding: 0 var(--s1); } }
 @media (max-width: 560px) {
   .bar-pick { gap: var(--s1); padding: var(--s2) var(--s2) var(--s2) var(--s3); } .bar-pick p { white-space: nowrap; } .bar-pick .btn { padding-inline: var(--s3); }
-  .shelf .stubs { grid-column: 3; border-top: 0; flex-direction: column; } .shelf .stub { min-width: 52px; min-height: 0; border-left: 2px dashed var(--line); font-size: 1rem; } .shelf .stub + .stub { border-top: 1px solid var(--line); }
+  .shelf .stub { min-width: 0; font-size: 1rem; }
+  .shelf .stubs[data-many='false'] { grid-column: 3; border-top: 0; } .shelf .stubs[data-many='false'] .stub { min-width: 52px; border-left: 2px dashed var(--line); }
+  .shelf .stubs[data-many='true'] .stub { flex-wrap: wrap; gap: 2px 6px; padding: var(--s1); }
   .shelf .tag-pick { padding-left: var(--s3); } .picks { padding-left: var(--s3); }
 }
 
