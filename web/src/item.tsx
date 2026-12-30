@@ -1,6 +1,6 @@
 import { For, Show, createEffect, createResource, createSignal, on } from 'solid-js';
 import { useNavigate, useParams } from '@solidjs/router';
-import { type Item, type Meta, type Work, act, ago, api, beat, bytes, mediaName, needsAnswer, percent, plural, state, status, toast } from './api';
+import { type Item, type Meta, type Work, act, ago, api, beat, bytes, mediaName, needsAnswer, percent, plural, seriesOf, state, status, toast } from './api';
 import { Ask, Chooser, Where } from './queue';
 import { Cover, Dialog, Note, Skeleton } from './ui';
 
@@ -70,7 +70,7 @@ export function ItemPage() {
                 <For each={i().works}>{(w) => (
                   <li>
                     <div class="line">
-                      <div><b class="wrap">{w.meta?.title ?? w.name}</b><p class="sub">{w.state === 'asking' ? 'Needs an answer' : w.state === 'skipped' ? 'Left out' : [w.meta!.authors.join(', '), w.meta!.series && `${w.meta!.series} ${w.meta!.number}`.trim(), w.meta!.year].filter(Boolean).join(' · ')}</p></div>
+                      <div><b class="wrap">{w.meta?.title ?? w.name}</b><p class="sub">{w.state === 'asking' ? 'Needs an answer' : w.state === 'skipped' ? 'Left out' : [w.meta!.authors.join(', '), seriesOf(w.meta!), w.meta!.year].filter(Boolean).join(' · ')}</p></div>
                       <Show when={w.state !== 'asking' && !(i().moves && i().state === 'done') && ['done', 'failed', 'review'].includes(i().state) && !i().running}><button class="btn end" onClick={() => { setChoice(w.meta); setEditing(w); }}>Correct<span class="sr"> {w.meta?.title ?? w.name}</span></button></Show>
                     </div>
                     <details><summary>{plural(w.files.length, 'file')}, {bytes(w.files.reduce((n, f) => n + f.size, 0))}</summary><ul class="files"><For each={w.files}>{(f) => <li class="wrap">{f.path}</li>}</For></ul></details>

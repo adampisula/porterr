@@ -599,7 +599,7 @@ def assistant(F, me, bob, conn, a, k, n):
         {"action": "correct", "ids": [bad], "title": "Emma", "author": "Jane Austen", "year": "1815"},
         {"action": "correct", "ids": [ph], "title": "Project Hail Mary", "author": "Andy Weir", "series": "Hail", "number": "1", "reason": "It is in a series."},
         {"action": "correct", "ids": [tan], "title": "Dune Messiah", "author": "Frank Herbert", "reason": "Nothing new"},
-        {"action": "correct", "ids": [tan], "series": "Dune", "number": "2"},
+        {"action": "correct", "ids": [tan], "series": "Dune 2"},
         {"action": "remove", "ids": [copy], "keep": emma, "reason": "It is there twice."},
         {"action": "remove", "ids": [tan], "keep": emma, "reason": "not even the same book"},
         {"action": "remove", "ids": [one("Dune Messiah", k["id"])], "keep": tan, "reason": "in another library"},
@@ -635,14 +635,14 @@ def assistant(F, me, bob, conn, a, k, n):
     x = do(pick("correct", "PHM")); assert x["state"] == "done", x
     assert Fake.abs_items["li_1"]["metadata"]["series"] == [{"name": "Hail", "sequence": "1"}] and Fake.abs_items["li_1"]["metadata"]["title"] == "Project Hail Mary"
     ok(me("POST", f"/api/assist/{x['id']}/undo", {})); assert Fake.abs_items["li_1"]["metadata"]["title"] == "PHM" and Fake.abs_items["li_1"]["metadata"]["series"] == []
-    x = do(pick("correct", "Dune Messiah")); assert x["state"] == "done" and any(m == "PATCH" and p == "/api/v1/admin/books/b_mess" and json.loads(b)["series_index"] == 2 for m, p, b in Fake.seen), x
+    x = do(pick("correct", "Dune Messiah")); assert x["state"] == "done" and any(m == "PATCH" and p == "/api/v1/admin/books/b_mess" and (json.loads(b)["series"], json.loads(b)["series_index"]) == ("Dune", 2) for m, p, b in Fake.seen), x
     # Removing keeps the files aside
     twin = (kav / "Emma copy/Emma.epub").read_bytes(); x = do(pick("remove", "Emma")); assert x["state"] == "done" and x["undo"], x
     assert not (kav / "Emma copy").exists() and (kav / "Emma!/Emma!.epub").exists() and any(p.name == "Emma.epub.removed" for p in kav.rglob("*"))
     until("it left the shelf", lambda: not any(r["id"] == copy for r in shelf()))
     ok(me("POST", f"/api/assist/{x['id']}/undo", {})); assert (kav / "Emma copy/Emma.epub").read_bytes() == twin
     # What was dismissed or undone does not come back, and copies in two libraries are fine
-    ok(me("DELETE", f"/api/assist/{pick('advise', 'PHM')['id']}"))
+    beat = ok(me("GET", "/api/state"))["assist"]; ok(me("DELETE", f"/api/assist/{pick('advise', 'PHM')['id']}")); assert ok(me("GET", "/api/state"))["assist"] > beat, "open pages hear of it"
     ok(me("POST", "/api/shelf/read", {})); time.sleep(0.3); until("the libraries are read", quiet)
     Fake.said = [Fake.said[0]]; Fake.asked.clear(); look(); left = [(x["kind"], x["titles"][0]["title"]) for x in view()["suggestions"] if x["state"] == "open"]
     assert left == [("remove", "Emma!")], left  # which Porterr says itself

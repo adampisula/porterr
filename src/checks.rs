@@ -92,6 +92,35 @@ pub async fn known(app: &App, r: &ShelfRow) -> Known {
     Some((only.source.clone(), only.meta.clone()))
 }
 
+/// How the libraries spell their series, so that every book of one says the same: “The Remembrance of
+/// Earth’s Past” from a lookup is the “Remembrance of Earth’s Past” that is there.
+pub struct Spelling(BTreeMap<String, String>);
+impl Spelling {
+    fn key(name: &str) -> String {
+        let p = media::plain(name);
+        p.strip_prefix("the ").map(str::to_owned).unwrap_or(p)
+    }
+    pub fn of(rows: &[ShelfRow]) -> Self {
+        let mut count: BTreeMap<String, usize> = BTreeMap::new();
+        for r in rows.iter().filter(|r| r.media != Media::Comic) {
+            let name = &r.current().series;
+            for n in media::numbered(name).map(|n| n.0).into_iter().chain([name.clone()]).filter(|n| !n.is_empty()) {
+                *count.entry(n).or_default() += 1;
+            }
+        }
+        let mut all: Vec<(String, usize)> = count.into_iter().collect();
+        // The most common one comes last and wins, and the shorter of two.
+        all.sort_by_key(|(name, n)| (*n, std::cmp::Reverse(name.chars().count())));
+        Self(all.into_iter().map(|(name, _)| (Self::key(&name), name)).collect())
+    }
+    /// Only for a name that is new to a title. What it has already is a matter of taste.
+    pub fn apply(&self, new: &mut Meta, old: &Meta) {
+        if new.series != old.series && let Some(name) = self.0.get(&Self::key(&new.series)) {
+            new.series = name.clone();
+        }
+    }
+}
+
 /// The details as they should be, and why, when a lookup leaves no doubt.
 pub fn correction(r: &ShelfRow, known: &Meta) -> Option<(Meta, String)> {
     let cur = r.current();
@@ -111,6 +140,14 @@ pub fn correction(r: &ShelfRow, known: &Meta) -> Option<(Meta, String)> {
         m.authors = known.authors.clone();
         why.push("The author is the name of a folder.".into());
     }
+    // A number has its own place, next to the name.
+    if let Some((name, n, plainly)) = media::numbered(&cur.series) && (plainly || n == cur.number || n == known.number || media::plain(&name) == media::plain(&known.series)) {
+        m.series = name;
+        if cur.number.is_empty() {
+            m.number = n;
+        }
+        why.push("The number doesn’t belong in the name of the series.".into());
+    }
     // “0.5” and “3.1” are short stories, or somebody’s idea of an order.
     let number = known.number.parse::<u32>().is_ok_and(|n| n > 0);
     if number && (cur.series.is_empty() || cur.number.is_empty() && media::plain(&cur.series) == media::plain(&known.series)) {
@@ -118,7 +155,7 @@ pub fn correction(r: &ShelfRow, known: &Meta) -> Option<(Meta, String)> {
             m.series = known.series.clone();
         }
         m.number = known.number.clone();
-        why.push(format!("It is number {} of {}.", m.number, m.series));
+        why.push(format!("It is number {} in its series.", m.number));
     }
     (!why.is_empty()).then(|| (m, why.join(" ")))
 }
@@ -224,14 +261,25 @@ mod tests {
         let fix = |r: Meta| correction(&row(1, r, 1, "x.epub"), &known).map(|(m, why)| (m.title, m.authors.join("|"), m.series, m.number, why));
         let (t, a, s, n, why) = fix(Meta { authors: vec!["Herbert".into(), "Frank".into()], ..m("dune_messiah [retail]", "", "", "") }).unwrap();
         assert_eq!((t.as_str(), a.as_str(), s.as_str(), n.as_str()), ("Dune Messiah", "Frank Herbert", "Dune", "2"));
-        assert_eq!(why, "The title looks like a file name. The author is written last name first. It is number 2 of Dune.");
+        assert_eq!(why, "The title looks like a file name. The author is written last name first. It is number 2 in its series.");
         assert_eq!(fix(known.clone()), None);
+        for (s, n) in [("Dune 2", "2"), ("Dune 2", ""), ("Dune, Book 2", "")] {
+            let (_, _, series, number, why) = fix(m("Dune Messiah", "Frank Herbert", s, n)).unwrap();
+            assert_eq!((series.as_str(), number.as_str(), why.as_str()), ("Dune", "2", "The number doesn’t belong in the name of the series."));
+        }
         assert_eq!(fix(m("Dune Messiah", "Frank Herbert", "The Dune Chronicles", "2")), None, "a matter of taste");
         assert_eq!(fix(m("Dune Messiah: A Novel", "Frank Herbert", "Dune", "")).unwrap().0, "Dune Messiah: A Novel");
         assert_eq!(fix(m("02 - Dune Messiah", "Frank Herbert - The Dune Chronicles", "Dune", "2")).unwrap().4, "The title looks like a file name. The author is the name of a folder.");
         // What the app shows counts, not what Porterr calls it.
         let r = ShelfRow { shown: Some(m("Dune Messiah", "", "", "")), ..row(1, known.clone(), 1, "x") };
-        assert_eq!(correction(&r, &known).unwrap().1, "The author is missing. It is number 2 of Dune.");
+        assert_eq!(correction(&r, &known).unwrap().1, "The author is missing. It is number 2 in its series.");
+    }
+    #[test]
+    fn spells_a_series_like_the_library() {
+        let rows = [row(1, m("The Dark Forest", "Cixin Liu", "Remembrance of Earth’s Past 2", ""), 1, "a"), row(2, m("Leviathan Wakes", "J. Corey", "The Expanse", "1"), 1, "b")];
+        let s = Spelling::of(&rows);
+        let said = |name: &str| { let mut new = m("X", "Y", name, "1"); s.apply(&mut new, &m("X", "Y", "", "")); new.series };
+        assert_eq!((said("The Remembrance of Earth's Past"), said("Expanse"), said("The Culture")), ("Remembrance of Earth’s Past".into(), "The Expanse".into(), "The Culture".into()));
     }
     #[test]
     fn finds_copies_and_gaps() {

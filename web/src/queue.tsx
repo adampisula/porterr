@@ -1,7 +1,7 @@
 import { For, Show, createEffect, createMemo, createResource, createSignal, on } from 'solid-js';
 import { A } from '@solidjs/router';
 import Check from 'lucide-solid/icons/check';
-import { type Candidate, type Item, type Media, type Meta, type Work, act, admin, api, asking, emptyMeta, medias, mediaPlural, needsAnswer, state } from './api';
+import { type Candidate, type Item, type Media, type Meta, type Work, act, admin, api, asking, emptyMeta, medias, mediaPlural, needsAnswer, seriesOf, state } from './api';
 import { openAdd } from './add';
 import { HomeQuestion } from './home';
 import { Cover, MediaIcon, Skeleton, Tag } from './ui';
@@ -133,7 +133,7 @@ export function Chooser(p: { work: Pick<Work, 'id' | 'name' | 'candidates'>; med
         <label class="opt">
           <input type="radio" name={name} checked={pick() === n()} onChange={() => { setPick(n()); setOwn(c.meta); }} />
           <Cover src={c.meta.cover} media={p.media} />
-          <span class="opt-what"><b>{c.meta.title}</b><span class="sub">{[c.meta.authors.join(', '), c.meta.year].filter(Boolean).join(', ')}{c.meta.series ? <><br />{c.meta.series}{c.meta.number && ` ${c.meta.number}`}</> : ''}</span></span>
+          <span class="opt-what"><b>{c.meta.title}</b><span class="sub">{[c.meta.authors.join(', '), c.meta.year].filter(Boolean).join(', ')}{c.meta.series ? <><br />{seriesOf(c.meta)}</> : ''}</span></span>
           <span class="opt-why sub">{c.why}<br />{c.source}</span>
         </label>
       )}</For>

@@ -577,7 +577,7 @@ async fn assist_do(State(app): State<Arc<App>>, Admin(me): Admin, Path(id): Path
 }
 async fn assist_dismiss(State(app): State<Arc<App>>, _: Admin, Path(id): Path<i64>) -> Api<Json<Value>> {
     app.db.lock().execute("UPDATE suggestions SET state = 'dismissed' WHERE id = ?1 AND state IN ('open', 'failed')", [id])?;
-    app.changed();
+    app.assist_changed();
     Ok(Json(json!({ "ok": true })))
 }
 async fn assist_undo(State(app): State<Arc<App>>, _: Admin, Path(id): Path<i64>) -> Api<Json<Value>> {

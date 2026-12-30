@@ -4,13 +4,13 @@ import { type Media, type Meta, act, admin, ago, api, mediaName, plural, state }
 import { Cover, Note, Skeleton } from './ui';
 
 type Kind = 'correct' | 'remove' | 'move' | 'copy' | 'advise';
-type Titled = { id: number; media: Media; title: string; author: string; series: string; cover: string; year: string; unseen: boolean; library: string; label: string; files: number; size: number; path: string | null };
+type Titled = { id: number; media: Media; title: string; author: string; series: string; number: string; cover: string; year: string; unseen: boolean; library: string; label: string; files: number; size: number; path: string | null };
 type How = { label: string; library: string; text: string; by_hand?: boolean; final?: boolean };
 type Suggestion = {
   id: number; kind: Kind; why: string; state: 'open' | 'doing' | 'done' | 'failed'; result: string | null; undo: boolean; titles: Titled[];
   meta: Meta | null; checked: string | null; guess: boolean; name: string; to: { label: string; library: string } | null; keep: Titled | null; how: How[]; paths: string[];
 };
-type Run = { done: number; of: number; working: boolean; error: string | null; at: number };
+type Run = { done: number; looked: number; of: number; model: boolean; asking: boolean; working: boolean; error: string | null; at: number };
 type View = { assistant: { name: string; type: string; url: string | null; model: string | null } | null; run: Run | null; suggestions: Suggestion[] };
 
 const groups: { kind: Kind; title: string; one: string; again: string; all?: string }[] = [
@@ -26,13 +26,20 @@ const doneName = (s: Suggestion) => s.name || (s.meta?.title ?? s.titles[0]?.tit
 
 /** What the assistant suggests. Every change waits for a click. */
 export function CleanupPage() {
-  const [view] = createResource(() => state() && admin() && `${state()!.assist} ${state()!.shelf.version}`, () => api<View>('GET', '/api/assist'));
+  const [view, { mutate, refetch }] = createResource(() => state() && admin() && `${state()!.assist} ${state()!.shelf.version}`, () => api<View>('GET', '/api/assist'));
   const [wish, setWish] = createSignal('');
   const [busy, setBusy] = createSignal(false);
   const run = () => view.latest?.run;
   const open = (k: Kind) => view.latest?.suggestions.filter((s) => s.kind === k && s.state !== 'done') ?? [];
   const done = createMemo(() => view.latest?.suggestions.filter((s) => s.state === 'done') ?? []);
   const any = () => groups.some((g) => open(g.kind).length);
+  // Gone at once. It comes back if that didn't work.
+  const dismiss = async (s: Suggestion) => {
+    mutate((v) => v && { ...v, suggestions: v.suggestions.filter((x) => x.id !== s.id) });
+    if (!(await act(() => api('DELETE', `/api/assist/${s.id}`)))) void refetch();
+  };
+  // Looking a title up is one half, and what the model says about it the other.
+  const share = () => { const r = run()!; return ((r.model ? (r.looked + r.done) / 2 : r.done) / Math.max(1, r.of)) * 100; };
   const start = async () => { setBusy(true); await act(() => api('POST', '/api/assist', { wish: wish() })); setBusy(false); };
   const ready = (k: Kind) => open(k).filter((s) => s.state === 'open');
   const all = (k: Kind) => act(async () => { for (const s of ready(k)) await api('POST', `/api/assist/${s.id}`, {}); });
@@ -51,7 +58,6 @@ export function CleanupPage() {
                   <Show when={view.latest!.assistant}><label class="field"><span>What should it look for?<i> optional</i></span><input class="input" maxlength="1000" disabled={!!run()?.working} value={wish()} placeholder="Leave empty for everything, or: copy all comics to Stump" onInput={(e) => setWish(e.currentTarget.value)} /></label></Show>
                   <Show when={run()?.working} fallback={<button class="btn btn-main" disabled={busy()}>{run() || any() ? 'Look again' : 'Look through everything'}</button>}><button type="button" class="btn" onClick={() => act(() => api('DELETE', '/api/assist'))}>Stop</button></Show>
                 </form>
-                <Show when={run()?.working}><div role="status" class="gap"><p class="muted">Looked at {run()!.done} of {plural(run()!.of, 'title')}. You can leave this page.</p><div class="bar"><div style={{ width: `${(run()!.done / Math.max(1, run()!.of)) * 100}%` }} /></div></div></Show>
                 <Show when={run()?.error}><div class="gap"><Note bad>{run()!.error}</Note></div></Show>
                 <Show when={run() && !run()!.working && !run()!.error && !any()}><p class="gap">{run()!.done < run()!.of ? `Stopped after ${plural(run()!.done, 'title')}.` : `Looked through ${plural(run()!.of, 'title')} ${ago(run()!.at)}.`} There is nothing to change.</p></Show>
               </section>
@@ -59,10 +65,16 @@ export function CleanupPage() {
             <Show when={open(g.kind).length}>
               <section>
                 <div class="line"><h2>{g.title}</h2><Show when={g.all && ready(g.kind).length > 1}><button class="link end" onClick={() => all(g.kind)}>{g.all} {ready(g.kind).length}</button></Show></div>
-                <ul class="panel list"><For each={open(g.kind)}>{(s) => <Suggested s={s} label={s.state === 'failed' ? 'Try again' : g.one} />}</For></ul>
+                <ul class="panel list"><For each={open(g.kind)}>{(s) => <Suggested s={s} label={s.state === 'failed' ? 'Try again' : g.one} dismiss={() => void dismiss(s)} />}</For></ul>
               </section>
             </Show>
           )}</For>
+          <Show when={run()?.working}>
+            <div class="run">
+              <p role="status">{run()!.asking ? `${view.latest!.assistant?.name ?? 'The assistant'} is thinking.` : `Looked at ${run()!.looked} of ${plural(run()!.of, 'title')}.`}<span class="sub"> You can leave this page.</span></p>
+              <div class="bar" classList={{ busy: run()!.asking }} role="progressbar" aria-label="Looking through the libraries" aria-valuemin="0" aria-valuemax="100" aria-valuenow={Math.round(share())}><div style={{ width: `${share()}%` }} /></div>
+            </div>
+          </Show>
           <Show when={done().length}>
             <section>
               <div class="line"><h2>Done</h2></div>
@@ -77,17 +89,17 @@ export function CleanupPage() {
   );
 }
 
-const labels: [keyof Meta, string][] = [['title', 'Title'], ['authors', 'Author'], ['series', 'Series'], ['number', 'Number'], ['year', 'Year']];
+const labels: [keyof Meta, string][] = [['title', 'Title'], ['authors', 'Author'], ['series', 'Series'], ['number', 'Number in the series'], ['year', 'Year']];
 /** Only the details that would change, old and new. */
 function changes(s: Suggestion) {
   const t = s.titles[0];
   if (!s.meta || !t) return [];
-  const old: Record<string, string> = { title: t.title, authors: t.author, series: t.series, year: t.year };
-  const now: Record<string, string> = { title: s.meta.title, authors: s.meta.authors.join(', '), series: `${s.meta.series} ${s.meta.number}`.trim(), year: s.meta.year };
-  return labels.filter(([k]) => k !== 'number' && old[k] !== now[k]).map(([k, label]) => ({ label, from: old[k], to: now[k] }));
+  const old: Record<string, string> = { title: t.title, authors: t.author, series: t.series, number: t.number, year: t.year };
+  const now: Record<string, string> = { title: s.meta.title, authors: s.meta.authors.join(', '), series: s.meta.series, number: s.meta.number, year: s.meta.year };
+  return labels.filter(([k]) => old[k] !== now[k]).map(([k, label]) => ({ label, from: old[k], to: now[k] }));
 }
 
-function Suggested(p: { s: Suggestion; label: string }) {
+function Suggested(p: { s: Suggestion; label: string; dismiss: () => void }) {
   const t = () => p.s.titles[0];
   const [sure, setSure] = createSignal(false);
   const how = () => p.s.how.filter((h, n) => p.s.how.findIndex((x) => x.library === h.library && x.text === h.text) === n);
@@ -117,7 +129,7 @@ function Suggested(p: { s: Suggestion; label: string }) {
         <Show when={p.s.state === 'failed' && p.s.result}><p class="bad wrap" role="alert">{p.s.result}</p></Show>
         <div class="row">
           <Show when={p.label}><button class="btn" disabled={p.s.state === 'doing'} classList={{ bad: sure() }} onClick={start}>{p.s.state === 'doing' ? 'Working on it' : sure() ? 'Really delete for good?' : p.label}<span class="sr">: {t()?.title}</span></button></Show>
-          <Show when={p.s.state !== 'doing'}><button class="btn" classList={{ 'btn-quiet': !!p.label }} onClick={() => act(() => api('DELETE', `/api/assist/${p.s.id}`))}>{p.s.kind === 'advise' ? 'Got it' : 'Dismiss'}<span class="sr">: {t()?.title}</span></button></Show>
+          <Show when={p.s.state !== 'doing'}><button class="btn" classList={{ 'btn-quiet': !!p.label }} onClick={p.dismiss}>{p.s.kind === 'advise' ? 'Got it' : 'Dismiss'}<span class="sr">: {t()?.title}</span></button></Show>
         </div>
       </div>
     </li>

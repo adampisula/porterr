@@ -2,7 +2,7 @@ import { For, Show, createEffect, createMemo, createResource, createSignal, on }
 import { A, useNavigate } from '@solidjs/router';
 import Broom from 'lucide-solid/icons/wand-sparkles';
 import Rotate from 'lucide-solid/icons/refresh-cw';
-import { type Media, type Meta, type Shelved, type ShelvedFull, act, admin, api, bytes, loadState, mediaName, mediaPlural, medias, plural, state, toast } from './api';
+import { type Media, type Meta, type Shelved, type ShelvedFull, act, admin, api, bytes, loadState, mediaName, mediaPlural, medias, plural, seriesOf, state, toast } from './api';
 import { Chooser } from './queue';
 import { Cover, Dialog, Note, Seg, Skeleton } from './ui';
 
@@ -32,7 +32,7 @@ export function LibraryPage() {
     for (const r of list.latest ?? []) {
       const t = all.get(r.group);
       if (t) { t.rows.push(r); t.cover ||= r.cover; t.unclear ||= r.state === 'unsure'; }
-      else all.set(r.group, { key: r.group, media: r.media, title: r.title, author: r.author, series: [r.series, r.number].filter(Boolean).join(' '), cover: r.cover, unclear: r.state === 'unsure', rows: [r] });
+      else all.set(r.group, { key: r.group, media: r.media, title: r.title, author: r.author, series: seriesOf(r), cover: r.cover, unclear: r.state === 'unsure', rows: [r] });
     }
     return [...all.values()].sort((a, b) => shown(a).localeCompare(shown(b)));
   });

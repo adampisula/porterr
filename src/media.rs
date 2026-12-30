@@ -143,6 +143,7 @@ pattern!(VOLUME, r"(?i)(?:^|[\s,._-])(?:volume|vol|tome?|v)\.?\s*(\d+(?:\.\d+)?)
 pattern!(CHAPTER, r"(?i)(?:^|[\s,._-])(?:chapter|chap|ch|c|issue)\.?\s*(\d+(?:\.\d+)?)\b|#\s*(\d+(?:\.\d+)?)");
 pattern!(TRAILING, r"\s(\d{1,4}(?:\.\d+)?)$");
 pattern!(SERIES_NO, r"(?i)^(.*?)[\s,#]*(?:book|vol\.?|volume|#)?\s*(\d+(?:\.\d+)?)$");
+pattern!(NUMBERED, r"(?i)^(.*?\w.*?)(?:[\s,:(\[-]+(book|volume|vol|part|no|nr)\.?\s*#?|[\s,:(\[]*(#)|[\s,(\[]+)\s*0*(\d{1,3}(?:\.\d+)?)[)\]]?$");
 pattern!(LEADING, r"^\d{1,3}(?:\.\d+)?\s*[-._]\s+");
 pattern!(BY, r"(?i)^(.+?)\s+by\s+(.+)$");
 
@@ -324,6 +325,22 @@ pub fn plain(s: &str) -> String {
     let s = s.replace(['ł', 'Ł'], "l").replace(['ø', 'Ø'], "o").replace('&', " and ");
     let s: String = s.nfkd().filter(|c| !is_combining_mark(*c) && !"'’`".contains(*c)).flat_map(char::to_lowercase).map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
     s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The name of a series and the number that was written into it, as in “Dune 2” or “Dune, Book 2”, and
+/// whether a word or sign says that it is a number. “Area 51” looks the same, so the caller decides.
+pub fn numbered(series: &str) -> Option<(String, String, bool)> {
+    let c = NUMBERED.captures(series.trim())?;
+    Some((c[1].trim_end_matches([' ', ',', ':', '-', '(', '[']).to_owned(), c[4].to_owned(), c.get(2).or(c.get(3)).is_some()))
+}
+/// Takes the number out of the name of a series when it is certain to be one, since it has its own place.
+pub fn unnumber(m: &mut Meta) {
+    if let Some((name, n, plainly)) = numbered(&m.series) && (plainly || n.parse::<f64>().ok() == m.number.parse::<f64>().ok()) {
+        m.series = name;
+        if m.number.is_empty() {
+            m.number = n;
+        }
+    }
 }
 
 fn tidy(s: &str) -> String {
@@ -591,6 +608,17 @@ mod tests {
         assert_eq!(guess_media(&files(&["a/x.epub"])), Some(Media::Book));
         assert_eq!(guess_media(&[("a.mp3".into(), 900), ("a.pdf".into(), 5)]), Some(Media::Audiobook));
         assert_eq!(guess_media(&files(&["a.mkv"])), None);
+    }
+    #[test]
+    fn keeps_numbers_out_of_series() {
+        let bare = |s: &str, n: &str| { let mut m = Meta { series: s.into(), number: n.into(), ..Meta::default() }; unnumber(&mut m); (m.series, m.number) };
+        for s in ["Dune 2", "Dune, Book 2", "Dune #2", "Dune (Book 2)", "Dune - Vol. 02", "Dune"] {
+            assert_eq!(bare(s, "2"), ("Dune".into(), "2".into()), "{s}");
+        }
+        assert_eq!(bare("Remembrance of Earth’s Past #1", ""), ("Remembrance of Earth’s Past".into(), "1".into()));
+        for (s, n) in [("Area 51", "3"), ("Area 51", ""), ("Catch-22", ""), ("Warhammer 40,000", "2"), ("Fahrenheit 451", "1"), ("1984", "1")] {
+            assert_eq!(bare(s, n), (s.into(), n.into()));
+        }
     }
     #[test]
     fn compares_names() {

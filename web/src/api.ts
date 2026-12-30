@@ -163,6 +163,8 @@ export function status(i: Item): string {
     case 'failed': return i.error ?? i.deliveries.find((d) => d.state === 'failed')?.error ?? 'Failed';
   }
 }
+/** “Dune #2”, so that the number doesn't look like a part of the name. */
+export const seriesOf = (m: { series: string; number: string }) => m.series && m.number ? `${m.series} #${m.number}` : m.series;
 export const emptyMeta = (title = ''): Meta => ({ title, authors: [], series: '', number: '', year: '', narrator: '', language: '', isbn: '', asin: '', cover: '' });
 
 // ---- theme ----

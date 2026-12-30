@@ -63,7 +63,13 @@ impl App {
             let Ok(Open::Lookup(l)) = self.open(c.id) else { return vec![] };
             let found = tokio::time::timeout(Duration::from_secs(20), l.search(q)).await.unwrap_or_else(|_| bail!("{} took too long to answer.", c.name));
             self.health(c.id, &found);
-            found.unwrap_or_default().into_iter().map(|m| (c.name.clone(), m)).collect()
+            found.unwrap_or_default().into_iter().map(|mut m| {
+                // “Batman Vol. 3” is what a series of comics is called.
+                if q.media != Media::Comic {
+                    media::unnumber(&mut m);
+                }
+                (c.name.clone(), m)
+            }).collect()
         });
         futures_util::future::join_all(asked).await.into_iter().flatten().collect()
     }

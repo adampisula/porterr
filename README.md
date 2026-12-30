@@ -129,6 +129,7 @@ and titles in the wrong library. You can also ask it for something, such as "cop
   file name supports, and waits for your click on each one.
 - **Corrections** go to Audiobookshelf and Tandem through their own settings, and into the EPUB file for the others,
   since Kavita and Stump show what the file says. For anything else Porterr tells you what to do by hand.
+- **A series** keeps one name for all its books, such as “Dune”. The number goes in its own field, never in the name.
 - **Removed files** wait 30 days in `.porterr-removed` inside the library, and Undo brings them back. Tandem has no
   such place: a book removed there is gone, and Porterr asks twice.
 - **What is sent to the model:** titles, authors, series, years and file names, never the files. With your own model server
