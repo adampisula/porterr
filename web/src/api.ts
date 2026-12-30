@@ -20,8 +20,8 @@ export type Item = {
   from_library: number | null; from_name: string | null; moves: boolean;
 };
 /** A title in a library, short for the list and in full. */
-export type Shelved = { id: number; library_id: number; media: Media; group: number; title: string; author: string; series: string; number: string; cover: string; /** Whether the cover is the library’s own. */ own: boolean; size: number; files: number; state: 'new' | 'sure' | 'unsure' | 'set'; unseen: boolean };
-export type ShelvedFull = { id: number; library_id: number; media: Media; name: string; files: { path: string; size: number }[]; size: number; meta: Meta; candidates: Candidate[]; state: Shelved['state']; folder: string | null };
+export type Shelved = { id: number; library_id: number; media: Media; group: number; title: string; author: string; series: string; number: string; cover: string; /** Whether the cover is the library’s own. */ own: boolean; size: number; files: number; state: 'new' | 'sure' | 'unsure' | 'set'; unseen: boolean; /** Audio that an app keeps to itself: the name of the recording or voice. */ voice: string | null; /** Whether the app read it aloud itself. */ made: boolean };
+export type ShelvedFull = { id: number; library_id: number; media: Media; name: string; files: { path: string; size: number }[]; size: number; meta: Meta; candidates: Candidate[]; state: Shelved['state']; folder: string | null; sound: { name: string; made: boolean; files: string[] } | null };
 export type Kind = 'client' | 'library' | 'lookup' | 'notifier' | 'assistant';
 export type ConnInfo = { id: number; kind: Kind; type: string; name: string; label: string; media: Media[]; could: Media[]; enabled: boolean; receives: boolean; error: string | null };
 export type Conn = ConnInfo & { settings: Record<string, string | boolean>; secrets: string[]; checked_at: number | null };

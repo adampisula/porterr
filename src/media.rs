@@ -232,8 +232,9 @@ pub struct Shelved {
     pub work: Work,
 }
 
-/// Sorts the files of a whole library, which holds many downloads and maybe several types.
-pub fn shelve(files: &[(String, u64)], media: &[Media]) -> Vec<Shelved> {
+/// Sorts the files of a whole library, which holds many downloads and maybe several types. `media` are
+/// the types to look for, and `ours` those it is meant for, which decide about files that could be either.
+pub fn shelve(files: &[(String, u64)], media: &[Media], ours: &[Media]) -> Vec<Shelved> {
     let known = |list: &[&str], p: &str| list.contains(&ext(p).as_str()) && !stem(p).starts_with("._");
     let mut out = vec![];
     let mut used = std::collections::HashSet::new();
@@ -243,6 +244,10 @@ pub fn shelve(files: &[(String, u64)], media: &[Media]) -> Vec<Shelved> {
             let home = home(&f.0);
             // Files right in the library's own folder have nothing to do with each other.
             homes.entry(if home.is_empty() { f.0.clone() } else { home }).or_default().push(f.clone());
+        }
+        // In a library for books, an e-book beside a recording is a book.
+        if !ours.contains(&Media::Audiobook) {
+            homes.values_mut().for_each(|g| g.retain(|f| !BOOK.contains(&ext(&f.0).as_str())));
         }
         for (home, group) in homes.iter().filter(|(_, g)| g.iter().any(|f| known(AUDIO, &f.0))) {
             let found = works(file_name(home), group, Media::Audiobook);
@@ -254,11 +259,13 @@ pub fn shelve(files: &[(String, u64)], media: &[Media]) -> Vec<Shelved> {
             }
         }
     }
-    let books = media.contains(&Media::Book);
+    // Notes beside a recording are no book.
+    let heard: std::collections::HashSet<String> = used.iter().map(|f: &String| folder(f).to_owned()).filter(|d| !d.is_empty()).collect();
+    let (books, comics) = (media.contains(&Media::Book), ours.contains(&Media::Comic) && !ours.contains(&Media::Book));
     let mut groups: BTreeMap<(Media, String), Work> = BTreeMap::new();
-    for f in files.iter().filter(|f| !used.contains(&f.0)) {
+    for f in files.iter().filter(|f| !used.contains(&f.0) && !(ext(&f.0) == "txt" && heard.contains(folder(&f.0)))) {
         let archive = ext(&f.0).starts_with("cb");
-        let (m, key, name) = if media.contains(&Media::Comic) && known(COMIC, &f.0) && (archive || !books) {
+        let (m, key, name) = if media.contains(&Media::Comic) && known(COMIC, &f.0) && (archive || comics || !books) {
             // “Berserk/v01.cbz” only says its series in the folder.
             let parts = std::iter::once(stem(&f.0)).chain(folder(&f.0).rsplit('/'));
             let name = parts.map(|p| comic(p).title).find(|t| !plain(t).is_empty()).unwrap_or_else(|| stem(&f.0).to_owned());
@@ -626,15 +633,15 @@ mod tests {
             "A Little Life.m4b", "Emma.mp3", "Ann/X/CD1/1.mp3", "Ann/X/CD2/1.mp3", "Ann/X/cover.jpg", "Ann/X/X.epub",
             "Berserk/BERSERK vol.01.cbz", "Berserk/v02.cbz", "Maus/Volume 1/ch1.cbz", "Dune/Dune (1)/Dune.epub", "Dune/Dune (1)/Dune.mobi", "Other/Dune.epub", "Uni/Maths.pdf",
         ]);
-        let all: Vec<_> = shelve(&f, ALL).into_iter().map(|s| (s.media.word(), s.work.name, s.work.files.len())).collect();
+        let all: Vec<_> = shelve(&f, ALL, ALL).into_iter().map(|s| (s.media.word(), s.work.name, s.work.files.len())).collect();
         let has = |m: &'static str, n: &str, c| all.iter().filter(|x| **x == (m, n.to_owned(), c)).count();
         assert_eq!((has("audiobook", "01 - Hyperion", 2), has("audiobook", "02 - Fall", 1), has("audiobook", "A Little Life", 1), has("audiobook", "Emma", 1), has("audiobook", "X", 4)), (1, 1, 1, 1, 1), "{all:?}");
         assert_eq!((has("comic", "BERSERK", 2), has("comic", "Maus", 1), has("book", "Dune", 2), has("book", "Dune", 1), has("book", "Maths", 1)), (1, 1, 1, 1, 1), "{all:?}");
         assert_eq!(all.len(), 10, "{all:?}");
         // A comic library may hold PDFs, and a book library ignores comics.
-        assert_eq!(shelve(&files(&["Maus/Maus.pdf"]), &[Media::Comic])[0].media, Media::Comic);
-        assert_eq!(shelve(&files(&["Maus/Maus.cbz"]), &[Media::Book]), []);
-        let hyperion = &shelve(&f, &[Media::Audiobook]).into_iter().find(|s| s.work.name == "01 - Hyperion").unwrap().work;
+        assert_eq!(shelve(&files(&["Maus/Maus.pdf"]), ALL, &[Media::Comic])[0].media, Media::Comic);
+        assert_eq!(shelve(&files(&["Maus/Maus.cbz"]), &[Media::Book], &[Media::Book]), []);
+        let hyperion = &shelve(&f, &[Media::Audiobook], ALL).into_iter().find(|s| s.work.name == "01 - Hyperion").unwrap().work;
         assert!(shelf_readings(hyperion, Media::Audiobook).iter().any(|m| m.title == "Hyperion" && m.authors == ["Dan Simmons"]));
         assert_eq!(guess(hyperion, Media::Audiobook).title, "Hyperion");
     }

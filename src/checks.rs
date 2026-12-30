@@ -121,6 +121,17 @@ impl Spelling {
     }
 }
 
+/// A title without the author at its end or start, if it has one there.
+fn without(title: &str, authors: &[String]) -> Option<String> {
+    let is = |s: &str| {
+        let s = media::plain(s);
+        !s.is_empty() && (s == media::plain(&authors.join(" ")) || authors.iter().any(|a| s == media::plain(a)))
+    };
+    let (end, by, start) = (title.rsplit_once(" - "), title.rsplit_once(" by "), title.split_once(" - "));
+    let t = end.filter(|x| is(x.1)).or(by.filter(|x| is(x.1))).map(|x| x.0).or(start.filter(|x| is(x.0)).map(|x| x.1))?.trim();
+    (!t.is_empty()).then(|| t.to_owned())
+}
+
 /// The details as they should be, and why, when a lookup leaves no doubt.
 pub fn correction(r: &ShelfRow, known: &Meta) -> Option<(Meta, String)> {
     let cur = r.current();
@@ -133,6 +144,11 @@ pub fn correction(r: &ShelfRow, known: &Meta) -> Option<(Meta, String)> {
     if cur.authors.is_empty() && !known.authors.is_empty() {
         m.authors = known.authors.clone();
         why.push("The author is missing.".into());
+        // It was only missing because the title had it: “Death's End - Cixin Liu”.
+        if let Some(t) = without(&m.title, &known.authors) {
+            m.title = t;
+            why = vec!["The author is part of the title.".into()];
+        }
     } else if media::plain(&cur.authors.join(" ")) != media::plain(&known.authors.join(" ")) && words(&cur.authors) == words(&known.authors) {
         m.authors = known.authors.clone();
         why.push("The author is written last name first.".into());
@@ -223,7 +239,7 @@ pub async fn recordings(app: &Arc<App>, rows: &[ShelfRow], libraries: &[Conn]) -
             }
         } else {
             let mut given = BTreeSet::new();
-            for r in audio.iter().filter(|r| asks.get(&r.library_id) == Some(&true)) {
+            for r in audio.iter().filter(|r| asks.get(&r.library_id) == Some(&true) && !r.sound.as_ref().is_some_and(|s| s.made)) {
                 if !audio.iter().any(|x| x.library_id == to.id && matcher::twins(&x.meta, &r.meta)) && given.insert(group(r.media, &r.meta)) {
                     let from = libraries.iter().find(|l| l.id == r.library_id).map_or("Another library", |l| &l.name);
                     out.push((r.id, to.id, format!("{from} has this recording, and {} doesn’t.", to.name)));
@@ -243,9 +259,17 @@ mod tests {
         Meta { title: title.into(), authors: Some(author.to_owned()).filter(|a| !a.is_empty()).into_iter().collect(), series: series.into(), number: number.into(), ..Meta::default() }
     }
     fn row(id: i64, meta: Meta, size: u64, path: &str) -> ShelfRow {
-        ShelfRow { id, library_id: 1, media: Media::Book, name: String::new(), files: vec![WorkFile { path: path.into(), size }], size, meta, candidates: vec![], state: "sure".into(), shown: None, unseen: false, art: String::new(), art_at: Default::default(), art_tag: String::new() }
+        ShelfRow { id, library_id: 1, media: Media::Book, name: String::new(), files: vec![WorkFile { path: path.into(), size }], size, meta, candidates: vec![], state: "sure".into(), shown: None, unseen: false, art: String::new(), art_at: Default::default(), art_tag: String::new(), sound: None }
     }
 
+    #[test]
+    fn takes_the_author_out_of_a_title() {
+        let by = |a: &[&str]| a.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        assert_eq!(without("Death's End - Cixin Liu", &by(&["Cixin Liu"])).unwrap(), "Death's End");
+        assert_eq!(without("Databases Illuminated by Catherine M. Ricardo, Susan D. Urban", &by(&["Catherine M. Ricardo", "Susan D. Urban"])).unwrap(), "Databases Illuminated");
+        assert_eq!(without("Dan Simmons - Hyperion", &by(&["Dan Simmons"])).unwrap(), "Hyperion");
+        assert!(without("Stand by Me", &by(&["Bo Reed"])).is_none() && without("Dune - Messiah", &by(&["Frank Herbert"])).is_none());
+    }
     #[test]
     fn knows_file_names() {
         for t in ["dune_messiah", "Dune [retail]", "Hyperion.epub", "dune messiah", "01 - Hyperion", "Dan Simmons - Hyperion", "Dune_ Book One in the Dune Chronicles [B0HQ4V4BGY]"] {

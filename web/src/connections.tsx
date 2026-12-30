@@ -109,7 +109,7 @@ function Form(p: { type: ConnType; d: Draft; set: (d: Partial<Draft>) => void; p
         <label class="field"><span>Name</span><input class="input" autofocus value={p.d.name} onInput={(e) => p.set({ name: e.currentTarget.value })} /></label>
         <Show when={p.type.kind === 'library'}><label class="field"><span>Short name</span><input class="input caps" maxlength="4" placeholder={p.type.label} value={p.d.label} onInput={(e) => p.set({ label: e.currentTarget.value })} /></label></Show>
       </div>
-      <Show when={p.type.media.length > 1}><div class="field"><span>Takes</span><MediaChips value={p.d.media} allowed={p.type.media} onChange={(media) => p.set({ media })} /></div></Show>
+      <Show when={p.type.media.length > 1}><div class="field"><span>Takes</span><MediaChips value={p.d.media} allowed={p.type.media} onChange={(media) => p.set({ media })} /><Show when={p.type.kind === 'library'}><small>What Porterr sends there. What is in it already shows in the library either way.</small></Show></div></Show>
       <For each={usual()}>{(f) => f.input === 'folder' ? <Folder f={f} d={p.d} put={p.put} /> : <Text f={f} d={p.d} put={p.put} />}</For>
       <Show when={shown().some((f) => f.input === 'layout')}>
         <For each={shown().filter((f) => f.input === 'layout')}>{(f) => (

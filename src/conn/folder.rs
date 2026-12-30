@@ -272,9 +272,9 @@ impl Library for Folder {
     fn folder(&self) -> Option<&Path> {
         Some(&self.folder)
     }
-    async fn list(&self, media: &[Media], skip: &[PathBuf]) -> Result<Vec<Held>> {
-        let (folder, skip, media) = (self.folder.clone(), skip.to_owned(), media.to_owned());
-        let mut held: Vec<Held> = tokio::task::spawn_blocking(move || anyhow::Ok(shelve(&deliver::walk(&folder, &skip)?, &media).into_iter().map(|shelved| Held { cover: art::places(&folder, &shelved.work, shelved.media), shelved, meta: None, shown: None, unseen: false }).collect())).await??;
+    async fn list(&self, media: &[Media], ours: &[Media], skip: &[PathBuf]) -> Result<Vec<Held>> {
+        let (folder, skip, media, ours) = (self.folder.clone(), skip.to_owned(), media.to_owned(), ours.to_owned());
+        let mut held: Vec<Held> = tokio::task::spawn_blocking(move || anyhow::Ok(shelve(&deliver::walk(&folder, &skip)?, &media, &ours).into_iter().map(|shelved| Held { cover: art::places(&folder, &shelved.work, shelved.media), shelved, meta: None, shown: None, unseen: false, sound: None }).collect())).await??;
         if self.by_api() {
             match self.abs_items().await {
                 Ok(items) => {
@@ -427,6 +427,9 @@ impl Library for Folder {
             send("Audiobookshelf", self.abs(reqwest::Method::PATCH, &format!("items/{id}/media")).json(&json!({ "metadata": done["metadata"] }))).await?;
             return Ok(());
         }
+        if let Ok(moves) = serde_json::from_value::<Vec<(String, String)>>(done["moved"].clone()) {
+            return self.arrange(&moves.into_iter().map(|(a, b)| (b, a)).collect::<Vec<_>>()).await.map(|_| ());
+        }
         let bin = self.bin(done["mark"].as_str().unwrap_or_default())?;
         let mut back = vec![];
         for f in done["removed"].as_array().into_iter().flatten().filter_map(Value::as_str) {
@@ -449,6 +452,19 @@ impl Library for Folder {
             tracing::warn!("{e:#}");
         }
         Ok(())
+    }
+    fn layout(&self, media: Media) -> Option<&str> {
+        self.layouts.iter().find(|(m, _)| *m == media).map(|(_, l)| l.as_str())
+    }
+    async fn arrange(&self, moves: &[(String, String)]) -> Result<Value> {
+        let (folder, pairs) = (self.folder.clone(), moves.to_owned());
+        tokio::task::spawn_blocking(move || deliver::shift(&folder, &pairs)).await??;
+        // Both places, since an app may have to notice that the old one is empty.
+        let paths: Vec<String> = moves.iter().flat_map(|(a, b)| [b, a]).map(|f| self.folder.join(f).display().to_string()).collect();
+        if let Err(e) = self.after(&paths).await {
+            tracing::warn!("{e:#}");
+        }
+        Ok(json!({ "moved": moves }))
     }
     async fn forget(&self, done: &Value) {
         if let Ok(bin) = self.bin(done["mark"].as_str().unwrap_or_default()) {

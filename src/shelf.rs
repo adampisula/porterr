@@ -122,22 +122,38 @@ async fn read(app: &Arc<App>, id: i64) -> Result<()> {
             skip.extend(o.folder().filter(|p| *p != f && p.starts_with(f)).map(PathBuf::from));
         }
     }
-    let held = library.list(&conn.media, &skip).await?;
+    // What Porterr sends there is a choice. What is there already shows whatever was chosen, unless
+    // another library in the same folder is for it.
+    let mut kinds = crate::conn::type_of(&conn.type_id)?.media.to_vec();
+    if let Some(f) = &folder {
+        for o in app.db.active(Kind::Library, None)?.iter().filter(|o| o.id != id && app.library(o.id).is_ok_and(|l| l.folder() == Some(f))) {
+            kinds.retain(|m| conn.media.contains(m) || !o.media.contains(m) && (conn.id < o.id || !crate::conn::type_of(&o.type_id).is_ok_and(|t| t.media.contains(m))));
+        }
+    }
+    let held = library.list(&kinds, &conn.media, &skip).await?;
     let known = delivered(app, id)?;
     let now = crate::now();
     let mut c = app.db.lock();
     let t = c.transaction()?;
-    let mut before: HashMap<(String, String), (i64, String)> = {
-        let mut q = t.prepare("SELECT media, key, id, state FROM shelf WHERE library_id = ?1")?;
-        q.query_map([id], |r| Ok(((r.get(0)?, r.get(1)?), (r.get(2)?, r.get(3)?))))?.collect::<rusqlite::Result<_>>()?
+    let mut before: HashMap<(String, String), (i64, String, String)> = {
+        let mut q = t.prepare("SELECT media, key, id, state, COALESCE(json_extract(files, '$[0].path'), '') FROM shelf WHERE library_id = ?1")?;
+        q.query_map([id], |r| Ok(((r.get(0)?, r.get(1)?), (r.get(2)?, r.get(3)?, r.get(4)?))))?.collect::<rusqlite::Result<_>>()?
     };
+    let keys: HashSet<(&str, &str)> = held.iter().map(|h| (h.shelved.media.word(), h.shelved.key.as_str())).collect();
     for h in &held {
         let (w, media) = (&h.shelved.work, h.shelved.media);
         let size: u64 = w.files.iter().map(|f| f.size).sum();
         let said = h.meta.clone().or_else(|| w.files.iter().find_map(|f| known.get(&folder.as_ref()?.join(&f.path).display().to_string())).cloned());
-        let row = match before.remove(&(media.word().to_owned(), h.shelved.key.clone())) {
-            Some((row, state)) => {
-                t.execute("UPDATE shelf SET name = ?2, files = ?3, size = ?4, shown = COALESCE(?5, shown), unseen = ?6, gone_at = NULL WHERE id = ?1", params![row, w.name, db::text(&w.files), size as i64, h.shown.as_ref().map(db::text), h.unseen])?;
+        // Files that Porterr moved are what they were, under another key.
+        let moved = || {
+            let (k, _) = before.iter().find(|((m, k), (_, _, first))| m == media.word() && !keys.contains(&(m.as_str(), k.as_str())) && w.files.iter().any(|f| f.path == *first))?;
+            Some(k.clone())
+        };
+        let key = (media.word().to_owned(), h.shelved.key.clone());
+        let key = if before.contains_key(&key) { key } else { moved().unwrap_or(key) };
+        let row = match before.remove(&key) {
+            Some((row, state, _)) => {
+                t.execute("UPDATE shelf SET name = ?2, files = ?3, size = ?4, shown = COALESCE(?5, shown), unseen = ?6, sound = ?7, key = ?8, gone_at = NULL WHERE id = ?1", params![row, w.name, db::text(&w.files), size as i64, h.shown.as_ref().map(db::text), h.unseen, h.sound.as_ref().map(db::text), h.shelved.key])?;
                 look(&t, row, &h.cover)?;
                 if state == "set" && h.meta.is_none() {
                     continue;
@@ -146,7 +162,7 @@ async fn read(app: &Arc<App>, id: i64) -> Result<()> {
             }
             None => {
                 let guess = media::guess(w, media);
-                t.execute("INSERT INTO shelf (library_id, media, key, name, files, size, meta, state, shown, unseen) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'new', ?8, ?9)", params![id, media.word(), h.shelved.key, w.name, db::text(&w.files), size as i64, db::text(&guess), h.shown.as_ref().map(db::text), h.unseen])?;
+                t.execute("INSERT INTO shelf (library_id, media, key, name, files, size, meta, state, shown, unseen, sound) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'new', ?8, ?9, ?10)", params![id, media.word(), h.shelved.key, w.name, db::text(&w.files), size as i64, db::text(&guess), h.shown.as_ref().map(db::text), h.unseen, h.sound.as_ref().map(db::text)])?;
                 let row = t.last_insert_rowid();
                 look(&t, row, &h.cover)?;
                 row
@@ -157,7 +173,7 @@ async fn read(app: &Arc<App>, id: i64) -> Result<()> {
         }
     }
     // Kept for a while, since a share that isn't mounted looks like an empty library.
-    for (row, _) in before.into_values() {
+    for (row, ..) in before.into_values() {
         t.execute("UPDATE shelf SET gone_at = COALESCE(gone_at, ?2) WHERE id = ?1", params![row, now])?;
     }
     t.execute("DELETE FROM shelf WHERE gone_at < ?1", [now - 30 * 86_400_000])?;
@@ -169,7 +185,9 @@ async fn read(app: &Arc<App>, id: i64) -> Result<()> {
             let _ = std::fs::remove_file(f.path());
         }
     }
-    info!("{} holds {} titles", conn.name, held.len());
+    let count = |m: Media| Some(held.iter().filter(|h| h.shelved.media == m).count()).filter(|n| *n > 0).map(|n| format!("{n} {}{}", m.word(), if n == 1 { "" } else { "s" }));
+    let counts: Vec<String> = media::ALL.iter().filter_map(|m| count(*m)).collect();
+    info!("{} holds {}", conn.name, if counts.is_empty() { "nothing".to_owned() } else { counts.join(", ") });
     Ok(())
 }
 
@@ -362,7 +380,7 @@ fn plans(app: &App, o: &Order) -> Result<Vec<Plan>> {
 }
 
 fn plan(app: &App, o: &Order, row: ShelfRow, libraries: &[Conn], held: &HashSet<(i64, String)>, busy: &HashSet<i64>) -> Result<Plan> {
-    let mut fits: Vec<&Conn> = libraries.iter().filter(|c| c.media.contains(&row.media) && (o.moves || c.id != row.library_id)).collect();
+    let mut fits: Vec<&Conn> = libraries.iter().filter(|c| if c.id == row.library_id { o.moves } else { c.media.contains(&row.media) }).collect();
     let mut there = vec![];
     if !o.moves {
         let g = group(row.media, &row.meta);
@@ -386,6 +404,8 @@ fn plan(app: &App, o: &Order, row: ShelfRow, libraries: &[Conn], held: &HashSet<
     let mut p = Plan { row, meta, to: vec![], there, stays: vec![], not: None };
     if busy.contains(&p.row.id) {
         p.not = Some("It is on its way already.".into());
+    } else if o.moves && p.row.sound.as_ref().is_some_and(|s| s.made) {
+        p.not = Some("Tandem read this aloud itself, so it can be copied but not moved.".into());
     } else if fits.is_empty() {
         p.not = Some(if p.there.is_empty() { format!("None of these libraries takes {}s.", p.row.media.word()) } else { format!("{} has it already.", p.there.join(" and ")) });
     }
@@ -561,7 +581,7 @@ mod tests {
     fn combines_titles() {
         let r = |id: i64, library_id: i64, media: Media, t: &str, a: &str| ShelfRow {
             id, library_id, media, name: String::new(), files: vec![], size: 0, meta: Meta { title: t.into(), authors: Some(a.to_owned()).filter(|a| !a.is_empty()).into_iter().collect(), ..Meta::default() },
-            candidates: vec![], state: "sure".into(), shown: None, unseen: false, art: String::new(), art_at: Places::default(), art_tag: String::new(),
+            candidates: vec![], state: "sure".into(), shown: None, unseen: false, art: String::new(), art_at: Places::default(), art_tag: String::new(), sound: None,
         };
         use Media::{Audiobook as A, Book as B, Comic as C};
         let go = |rows: &[ShelfRow]| titles(rows);

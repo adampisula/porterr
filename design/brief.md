@@ -86,6 +86,8 @@ in the same Kavita.
 - No searching for torrents. That stays with the tracker sites and Prowlarr.
 
 - The Library page has one row per title. A book, its audiobook and every copy are the same title; a comic is not. Dialogs that act on files say which of them they mean. Covers are the libraries' own.
+- Every dialog has a button to close it in its top right corner. Esc and a click outside do the same.
+- Never show nothing without a reason: a library in which nothing was found says so.
 - What Porterr can find out for certain it suggests by itself. The assistant comes after that, is optional and only suggests. Each suggestion is checked by Porterr's own rules, and a person carries it out. Removed files can be brought back for 30 days, also those a person deletes on the Library page.
 - Details are written into EPUB files only when someone corrects them, never into new downloads. Audio files are never changed: Audiobookshelf and Tandem keep their own details.
 - Folders are chosen in the page. The compose file only mounts them, as with Radarr.

@@ -79,6 +79,13 @@ library that has it. A book and its audiobook are one title, and the stubs say w
 read from disk, so an app's folder shows what is in it with or without a key. Reading changes nothing. Porterr looks up
 what each title is, and you can correct it.
 
+What a connection **takes** only says what Porterr sends there. What is there already shows either way, such as comics in
+a Stump that is only ticked for books. When several connections share a folder, each lists its own types. A library in
+which Porterr finds nothing says so.
+
+For audio in Tandem, open the title: it lists each recording with its name and the files it was made of, and also what
+Tandem has read aloud itself from beginning to end.
+
 Covers come from the libraries: from Tandem and Audiobookshelf as they show them, elsewhere from a picture beside the
 files or inside an EPUB, CBZ or audio file. Only when no library has one does the page show the one from a lookup.
 Porterr keeps small copies in `covers` in its data folder.
@@ -107,12 +114,15 @@ Moving a book out of Tandem also deletes the audio and reading positions it has 
 
 ### Between Tandem and Audiobookshelf
 
-Each connection only offers the types that are ticked in it, so tick both Books and Audiobooks where you want both.
+A library is only offered as a target for the types that are ticked in its connection, so tick both Books and Audiobooks
+where you want both.
 
 | | To Audiobookshelf | To Tandem |
 | --- | --- | --- |
 | E-book | Copied as an EPUB | Uploaded |
 | Audiobook | Tandem makes one M4B with chapters of its recording, which takes a few minutes | Porterr asks which e-book it belongs to |
+
+With several recordings of a book you choose which one goes. What Tandem read aloud itself can be copied, but not moved.
 
 Both ways work as a copy or a move. Recordings leave Tandem from version 0.11 on, and an older one hands out its e-books
 only for a user name and password, which you can add to its connection.
@@ -125,13 +135,19 @@ compare what Tandem made of them. Moving one out leaves you the M4B, and deletes
 
 Admins get **Clean up** on the Library page. Porterr compares what each app shows with the files and the lookups, and
 suggests what to change: titles that are file names, missing or reversed authors, missing series numbers, copies of the
-same title, gaps in a series, and recordings that Tandem or Audiobookshelf could use from the other.
+same title, gaps in a series, messy folders, and recordings that Tandem or Audiobookshelf could use from the other.
 
 If you add an assistant under Connections, a language model then looks at the rest: misspelled titles, unclear ones,
-and titles in the wrong library. You can also ask it for something, such as "copy all comics to Stump".
+and titles in the wrong library. You can also ask it for something, such as "put all
+Dune books in one folder".
 
 - **Nothing happens by itself.** Porterr drops ideas of the model that don't fit your libraries or that no lookup or
   file name supports, and waits for your click on each one.
+- **Messy folders** are files that lie loose in a library, or in a folder named like a download. Porterr makes the folders
+  that the library's layout asks for and moves the files there, with the covers and notes that belong to them. You see every
+  old and new path first. It never overwrites anything, moves all files of a title or none, and Undo puts them back.
+  A clear order of your own stays as it is. Audiobookshelf recognises moved files and keeps how far you listened. Stump and
+  Kavita may take them for new ones.
 - **Corrections** go to Audiobookshelf and Tandem through their own settings, and into the EPUB file for the others,
   since Kavita and Stump show what the file says. For anything else Porterr tells you what to do by hand.
 - **A series** keeps one name for all its books, such as “Dune”. The number goes in its own field, never in the name.

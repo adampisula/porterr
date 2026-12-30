@@ -55,6 +55,8 @@ export function LibraryPage() {
     return s.left ? `Looking up ${plural(s.left, 'title')}` : '';
   };
   const count = () => titles().filter((t) => t.unclear).length;
+  // Read without an error, and still nothing to show.
+  const bare = () => { const s = state()!.shelf; return s.reading.length || !titles().length ? [] : libraries().filter((l) => !s.errors[l.id] && !list.latest!.some((r) => r.library_id === l.id)); };
   return (
     <Show when={state() && list.latest} fallback={<Skeleton />}>
       <div class="line head"><h1>Library</h1><Show when={admin() && titles().length}><A class="link end" href="/library/cleanup"><Broom class="i" aria-hidden="true" />Clean up</A></Show><button class="link" classList={{ end: !admin() || !titles().length }} disabled={!!doing()} onClick={() => act(() => api('POST', '/api/shelf/read', {}))}><Rotate class="i" aria-hidden="true" />Read again</button></div>
@@ -63,6 +65,7 @@ export function LibraryPage() {
         <p class="muted lead" role="status">{plural(titles().length, 'title')} in {plural(libraries().length, 'library', 'libraries')}.{doing() && ` ${doing()}…`}</p>
         <For each={Object.entries(state()!.shelf.errors)}>{([id, e]) => <Note bad><b>{name(Number(id))} could not be read.</b> {e}</Note>}</For>
         <Unseen rows={list.latest!} />
+        <For each={bare()}>{(l) => <Note><b>Porterr found nothing in {l.name}.</b> {l.type === 'tandem' ? 'It has no books that are ready yet.' : 'No audiobooks, books or comics are in its folder. If there should be, check the folder of its connection.'}</Note>}</For>
         <Show when={titles().length} fallback={<Show when={!doing()}><section class="empty"><h2>Nothing in there yet</h2><p class="muted">Files that are already in a library’s folder show up here. To sort an old folder, add it as a plain folder and turn off new downloads for it.</p><Show when={admin()}><A class="btn" href="/connections?add=library">Add library</A></Show></section></Show>}>
           <div class="filters">
             <input class="input" type="search" aria-label="Search your libraries" placeholder="Search by title, author or series" value={q()} onInput={(e) => setQ(e.currentTarget.value)} />
@@ -166,7 +169,7 @@ function Details(p: { title: Title | null; close: () => void; send: (t: Title) =
             <p class="sub">{admin() ? 'Otherwise this only changes' : 'Saving changes'} what Porterr calls it. To rename the files, move it into the library it is in.<Show when={both()}> Title, author and series change for the {words(p.title!.kinds)}.</Show></p>
             <For each={all()}>{(r) => (
               <div><b>{name(r.library_id)}</b><Show when={both()}><span class="sub"> {mediaName[r.media].toLowerCase()}</span></Show><Show when={p.title?.rows.find((x) => x.id === r.id)?.unseen}><span class="sub"> hasn’t scanned these files yet</span></Show>
-                <details><summary>{plural(r.files.length, 'file')}{r.size ? `, ${bytes(r.size)}` : ''}</summary><ul class="files"><For each={r.files}>{(f) => <li class="wrap">{r.folder ? `${r.folder}/${f.path}` : f.path.split('/').pop()}</li>}</For></ul></details>
+                <Show when={r.sound} fallback={<details><summary>{plural(r.files.length, 'file')}{r.size ? `, ${bytes(r.size)}` : ''}</summary><ul class="files"><For each={r.files}>{(f) => <li class="wrap">{r.folder ? `${r.folder}/${f.path}` : f.path.split('/').pop()}</li>}</For></ul></details>}>{(s) => <Sound s={s()} />}</Show>
               </div>
             )}</For>
           </>
@@ -176,13 +179,23 @@ function Details(p: { title: Title | null; close: () => void; send: (t: Title) =
   );
 }
 
+/** Audio in an app that doesn’t show Porterr its files. */
+function Sound(p: { s: NonNullable<ShelvedFull['sound']> }) {
+  return (
+    <Show when={p.s.files.length} fallback={<p class="sub wrap">{p.s.made ? `Read aloud by Tandem in the voice “${p.s.name}”` : p.s.name || 'A recording'}. It is copied as one M4B file.</p>}>
+      <details open={p.s.files.length <= 6}><summary>{p.s.name || 'A recording'}, made of {plural(p.s.files.length, 'audio file')}</summary><p class="sub">It is copied as one M4B file.</p><ul class="files"><For each={p.s.files}>{(f) => <li class="wrap">{f}</li>}</For></ul></details>
+    </Show>
+  );
+}
+
 /** Asks which copies should go, and says what can't be taken back. */
 function Remove(p: { titles: Title[] | null; from: number; kind: Media | 'all'; close: () => void; gone: () => void }) {
   const [from, setFrom] = createSignal<string[]>([]);
   const [sure, setSure] = createSignal(false);
   const [busy, setBusy] = createSignal(false);
   const [left, setLeft] = createSignal<{ title: string; why: string }[]>([]);
-  const all = () => p.titles?.flatMap((t) => t.rows) ?? [];
+  // What Tandem read aloud goes with its e-book, and not alone.
+  const all = () => p.titles?.flatMap((t) => t.rows).filter((r) => !r.made) ?? [];
   const homes = createMemo(() => state()?.connections.filter((c) => all().some((r) => r.library_id === c.id)) ?? []);
   const at = (r: { library_id: number; media: Media }) => `${r.library_id} ${r.media}`;
   // A library may have the book and the audiobook, and a person may want to keep one of them.
@@ -238,6 +251,7 @@ function Send(p: { titles: Title[] | null; from: number; kind: Media | 'all'; cl
   const [from, setFrom] = createSignal(0);
   const [what, setWhat] = createSignal<Media[]>([]);
   const [trust, setTrust] = createSignal(false);
+  const [voice, setVoice] = createSignal(0);
   const [busy, setBusy] = createSignal(false);
   const libraries = () => state()?.connections.filter((c) => c.kind === 'library' && c.enabled) ?? [];
   const types = () => [...new Set(rows().map((r) => mediaPlural[r.media].toLowerCase()))].join(' or ');
@@ -247,12 +261,14 @@ function Send(p: { titles: Title[] | null; from: number; kind: Media | 'all'; cl
   const kinds = createMemo(() => kindsOf(p.titles?.flatMap((t) => t.kinds) ?? []));
   createEffect(on(() => p.titles, (t) => {
     if (!t) return;
-    setMoves(false); setTo([]); setTrust(false);
+    setMoves(false); setTo([]); setTrust(false); setVoice(0);
     setWhat(p.kind === 'all' ? kinds() : kinds().filter((m) => m === p.kind));
     setFrom(p.from || (homes().map((l) => ({ id: l.id, n: t.filter((x) => x.rows.some((r) => r.library_id === l.id)).length })).sort((a, b) => b.n - a.n)[0]?.id ?? 0));
   }));
   // Each comes from one library: the chosen one, or the first that has it.
-  const rows = createMemo(() => (p.titles ?? []).flatMap((t) => what().flatMap((m) => { const mine = t.rows.filter((r) => r.media === m); const home = mine.some((r) => r.library_id === from()) ? from() : mine[0]?.library_id; return mine.filter((r) => r.library_id === home); })));
+  const rows = createMemo(() => (p.titles ?? []).flatMap((t) => what().flatMap((m) => { const mine = t.rows.filter((r) => r.media === m); const home = mine.some((r) => r.library_id === from()) ? from() : mine[0]?.library_id; const here = mine.filter((r) => r.library_id === home); return here.some((r) => r.voice !== null) ? [here.find((r) => r.id === voice()) ?? here[0]] : here; })));
+  // Tandem can have a book in several voices, and only one at a time makes sense elsewhere.
+  const voices = createMemo(() => { const now = rows().find((r) => r.voice !== null); return p.titles?.length === 1 && now ? p.titles[0].rows.filter((r) => r.voice !== null && r.library_id === now.library_id) : []; });
   const sources = createMemo(() => [...new Set(rows().map((r) => r.library_id))]);
   const fits = createMemo(() => libraries().filter((l) => rows().some((r) => l.media.includes(r.media)) && (moves() || sources().some((s) => s !== l.id))));
   // Apps that could take it, if their connection said so.
@@ -291,6 +307,9 @@ function Send(p: { titles: Title[] | null; from: number; kind: Media | 'all'; cl
         <div class="field"><span>What</span><div class="checks"><For each={kinds()}>{(m) => (
           <label class="check"><input type="checkbox" checked={what().includes(m)} onChange={(e) => setWhat(e.currentTarget.checked ? kinds().filter((k) => k === m || what().includes(k)) : what().filter((k) => k !== m))} />{mediaPlural[m]}</label>
         )}</For></div></div>
+      </Show>
+      <Show when={voices().length > 1}>
+        <label class="field"><span>Which recording</span><select class="input" onChange={(e) => setVoice(Number(e.currentTarget.value))}><For each={voices()}>{(v) => <option value={v.id} selected={rows().some((r) => r.id === v.id)}>{v.made ? `Read aloud by Tandem: ${v.voice}` : v.voice || 'A recording'}</option>}</For></select></label>
       </Show>
       <div class="field"><span>To</span>
         <Show when={fits().length} fallback={<p class="muted">{rows().length ? `No other library takes ${types()}.` : 'Choose what should go first.'}<Show when={rows().length && !could().length}> Add one under Connections.</Show></p>}>

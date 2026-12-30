@@ -3,12 +3,12 @@ import { A } from '@solidjs/router';
 import { type Media, type Meta, act, admin, ago, api, mediaName, plural, state } from './api';
 import { Cover, Note, Skeleton } from './ui';
 
-type Kind = 'correct' | 'remove' | 'move' | 'copy' | 'advise';
+type Kind = 'correct' | 'remove' | 'arrange' | 'move' | 'copy' | 'advise';
 type Titled = { id: number; media: Media; title: string; author: string; series: string; number: string; cover: string; year: string; unseen: boolean; library: string; label: string; files: number; size: number; path: string | null };
 type How = { label: string; library: string; text: string; by_hand?: boolean; final?: boolean };
 type Suggestion = {
   id: number; kind: Kind; why: string; state: 'open' | 'doing' | 'done' | 'failed'; result: string | null; undo: boolean; titles: Titled[];
-  meta: Meta | null; checked: string | null; guess: boolean; name: string; to: { label: string; library: string } | null; keep: Titled | null; how: How[]; paths: string[];
+  meta: Meta | null; checked: string | null; guess: boolean; name: string; to: { label: string; library: string } | null; keep: Titled | null; how: How[]; paths: string[]; /** Old and new place of each file. */ files: [string, string][];
 };
 type Run = { done: number; looked: number; of: number; model: boolean; asking: boolean; working: boolean; error: string | null; at: number };
 type View = { assistant: { name: string; type: string; url: string | null; model: string | null } | null; run: Run | null; suggestions: Suggestion[] };
@@ -16,7 +16,8 @@ type View = { assistant: { name: string; type: string; url: string | null; model
 const groups: { kind: Kind; title: string; one: string; again: string; all?: string }[] = [
   { kind: 'correct', title: 'Wrong or missing details', one: 'Correct it', again: 'Correct it', all: 'Correct all' },
   { kind: 'remove', title: 'There twice', one: 'Remove', again: 'Remove' },
-  { kind: 'move', title: 'In the wrong place', one: 'Move it', again: 'Move it' },
+  { kind: 'arrange', title: 'Messy folders and file names', one: 'Tidy up', again: 'Tidy up', all: 'Tidy up all' },
+  { kind: 'move', title: 'In the wrong library', one: 'Move it', again: 'Move it' },
   { kind: 'copy', title: 'Of use in another library', one: 'Copy it', again: 'Copy it', all: 'Copy all' },
   { kind: 'advise', title: 'Worth knowing', one: '', again: '' },
 ];
@@ -50,12 +51,12 @@ export function CleanupPage() {
       <Show when={admin()} fallback={<p class="muted">Only an admin can change what the libraries hold.</p>}>
         <Show when={view.latest} fallback={<Show when={view.error} fallback={<Skeleton />}><Note bad>{(view.error as Error).message}</Note></Show>}>
               <section>
-                <p class="muted lead">Porterr compares names and details with your lookups, and looks for copies, gaps and recordings that another library is missing. Nothing changes until you say so.</p>
+                <p class="muted lead">Porterr compares names and details with your lookups, and looks for copies, gaps, messy folders and recordings that another library is missing. Nothing changes until you say so.</p>
                 <Show when={view.latest!.assistant} fallback={<p class="muted lead">A language model can find more, such as misspelled titles, and look for what you ask. <A class="more" href="/connections?add=assistant">Add an assistant</A></p>}>
                   {(who) => <p class="muted lead">Then {who().name} looks at the rest. Titles, authors and file names are sent to {who().type === 'claude' ? 'Anthropic' : host(who().url)}, the files themselves are not.</p>}
                 </Show>
                 <form class="wish" onSubmit={(e) => { e.preventDefault(); if (!run()?.working && !busy()) void start(); }}>
-                  <Show when={view.latest!.assistant}><label class="field"><span>What should it look for?<i> optional</i></span><input class="input" maxlength="1000" disabled={!!run()?.working} value={wish()} placeholder="Leave empty for everything, or: copy all comics to Stump" onInput={(e) => setWish(e.currentTarget.value)} /></label></Show>
+                  <Show when={view.latest!.assistant}><label class="field"><span>What should it look for?<i> optional</i></span><input class="input" maxlength="1000" disabled={!!run()?.working} value={wish()} placeholder="Leave empty for everything, or: put all Dune books in one folder" onInput={(e) => setWish(e.currentTarget.value)} /></label></Show>
                   <Show when={run()?.working} fallback={<button class="btn btn-main" disabled={busy()}>{run() || any() ? 'Look again' : 'Look through everything'}</button>}><button type="button" class="btn" onClick={() => act(() => api('DELETE', '/api/assist'))}>Stop</button></Show>
                 </form>
                 <Show when={run()?.error}><div class="gap"><Note bad>{run()!.error}</Note></div></Show>
@@ -101,6 +102,7 @@ function changes(s: Suggestion) {
 
 function Suggested(p: { s: Suggestion; label: string; dismiss: () => void }) {
   const t = () => p.s.titles[0];
+  const app = () => state()?.connections.find((c) => c.name === t()?.library)?.type ?? '';
   const [sure, setSure] = createSignal(false);
   const how = () => p.s.how.filter((h, n) => p.s.how.findIndex((x) => x.library === h.library && x.text === h.text) === n);
   const final = () => p.s.kind === 'remove' && p.s.how.some((h) => h.final);
@@ -123,6 +125,11 @@ function Suggested(p: { s: Suggestion; label: string; dismiss: () => void }) {
             <For each={p.s.titles}>{(x) => <><dt>Goes</dt><dd class="wrap">{x.path ?? x.title}<span class="sub"> {where(x)}</span></dd></>}</For>
             <Show when={p.s.keep}>{(k) => <><dt>Stays</dt><dd class="wrap">{k().path ?? k().title}<span class="sub"> {where(k())}</span></dd></>}</Show>
           </dl>
+        </Show>
+        <Show when={p.s.kind === 'arrange'}>
+          <dl class="diff"><For each={p.s.files.slice(0, 1)}>{([from, to]) => <><dt>Now</dt><dd class="wrap"><del>{from}</del></dd><dt>Then</dt><dd class="wrap"><ins>{to}</ins></dd></>}</For></dl>
+          <Show when={p.s.files.length > 1}><details><summary>{plural(p.s.files.length - 1, 'more file')}</summary><ul class="files"><For each={p.s.files.slice(1)}>{([from, to]) => <li class="wrap">{from.split('/').pop()} <span class="muted">to</span> {to}</li>}</For></ul></details></Show>
+          <p class="sub">Can be undone for 30 days.<Show when={['stump', 'kavita'].includes(app())}> {t()?.library} may take moved files for new ones and forget how far you read.</Show></p>
         </Show>
         <Show when={p.s.to}><p class="sub wrap">To {p.s.to!.library}{p.s.paths[0] ? `: ${p.s.paths[0]}` : ''}{p.s.paths.length > 1 ? ` and ${p.s.paths.length - 1} more` : ''}</p></Show>
         <For each={how()}>{(h) => <p class="sub wrap"><Show when={h.by_hand} fallback={<>{how().length > 1 && !h.text.includes(h.library) ? `${h.library}: ` : ''}{h.text}.</>}><b>For you to do:</b> {h.text}</Show></p>}</For>

@@ -204,7 +204,9 @@ button.tag-title { max-width: 100%; padding: 0; border: 0; background: none; tex
 .sheet { width: min(560px, calc(100vw - 32px)); max-height: min(860px, calc(100dvh - 48px)); padding: 0; border: 0; border-radius: var(--r-xl); background: var(--surface); color: var(--ink); box-shadow: var(--pop); overflow: hidden; }
 .sheet[open] { display: flex; animation: rise 0.2s var(--ease); } .sheet::backdrop { background: var(--shade); animation: fade 0.2s; }
 .sheet > form { display: flex; flex-direction: column; width: 100%; min-height: 0; }
-.sheet-head { padding: 22px var(--s5) var(--s3); } .sheet-head h2 { font: 600 var(--t-xl)/1.15 var(--head); overflow-wrap: anywhere; } .sheet-head p { margin-top: 4px; }
+.sheet-head { padding: 22px var(--s5) var(--s3); } /* Clear of the button to close it. */ .sheet-head h2 { padding-right: 40px; } .sheet-head h2 { font: 600 var(--t-xl)/1.15 var(--head); overflow-wrap: anywhere; } .sheet-head p { margin-top: 4px; }
+.sheet-x { position: absolute; top: 14px; right: 14px; display: grid; place-items: center; width: 40px; height: 40px; padding: 0; border: 0; border-radius: 999px; background: none; color: var(--mute); }
+.sheet-x:hover { background: var(--hover); color: var(--ink); }
 .sheet-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s4); padding: var(--s1) var(--s5) var(--s5); overflow-y: auto; overscroll-behavior: contain; }
 .sheet-body { grid-auto-rows: max-content; } .sheet-body > .seg { justify-self: start; }
 .sheet-body:has(.acts) { padding-bottom: 0; scroll-padding-bottom: 96px; }

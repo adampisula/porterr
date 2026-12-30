@@ -1,5 +1,6 @@
 mod api;
 mod art;
+mod arrange;
 mod assist;
 mod auth;
 mod checks;

@@ -78,10 +78,10 @@ fn original(name: &str) -> String {
     let e = media::ext(name);
     if e.is_empty() { layout::clean(name) } else { format!("{}.{e}", layout::clean(media::stem(name))) }
 }
-fn parent(p: &str) -> &str {
+pub fn parent(p: &str) -> &str {
     p.rsplit_once('/').map_or("", |(d, _)| d)
 }
-fn join(a: &str, b: &str) -> String {
+pub fn join(a: &str, b: &str) -> String {
     if a.is_empty() { b.to_owned() } else { format!("{a}/{b}") }
 }
 
@@ -222,12 +222,99 @@ pub fn clear(root: &Path, files: &[String]) -> Result<()> {
             _ => {}
         }
     }
+    drop_empty(root, files);
+    Ok(())
+}
+
+/// Moves files to other names and folders below `root`, all of them or none, and drops the folders that
+/// are empty because of it. Nothing is ever overwritten.
+pub fn shift(root: &Path, moves: &[(String, String)]) -> Result<()> {
+    let hidden = |p: &str| p.split('/').any(|c| c.starts_with('.'));
+    let (mut plan, mut claims, mut seen) = (vec![], vec![], std::collections::HashSet::new());
+    for (from, to) in moves {
+        let (src, dst) = (inside(root, from)?, inside(root, to)?);
+        ensure!(!hidden(to), "{to} would be hidden.");
+        ensure!(media::ext(from) == media::ext(to), "{from} would become another type of file.");
+        ensure!(src.is_file(), "{} is no longer there.", src.display());
+        ensure!(seen.insert(to.to_lowercase()), "Two files would both become {to}.");
+        // Some disks see no difference between “dune” and “Dune”.
+        ensure!(std::fs::symlink_metadata(&dst).is_err() || from.to_lowercase() == to.to_lowercase() && same_file(&src, &dst), "Something else is at {} already.", dst.display());
+        claims.push(Claim::on(&dst)?);
+        plan.push((src, dst));
+    }
+    let names = |to: bool| moves.iter().map(|(a, b)| if to { b.clone() } else { a.clone() }).collect::<Vec<_>>();
+    // Audiobookshelf knows a folder again when it is the same one, and with it how far someone listened.
+    if let Some((from, to)) = whole(root, moves) {
+        let (src, dst) = (inside(root, &from)?, inside(root, &to)?);
+        std::fs::create_dir_all(dst.parent().context("no folder")?).with_context(|| format!("Porterr may not make folders in {}", root.display()))?;
+        if std::fs::rename(&src, &dst).is_ok() {
+            drop_empty(root, &[from]);
+            return Ok(());
+        }
+    }
+    let mut made = 0;
+    let done = plan.iter().try_for_each(|(src, dst)| {
+        std::fs::create_dir_all(dst.parent().context("no folder")?).with_context(|| format!("Porterr may not make folders in {}", root.display()))?;
+        std::fs::rename(src, dst).with_context(|| format!("Porterr may not move {}", src.display()))?;
+        made += 1;
+        Ok(())
+    });
+    if done.is_err() {
+        for (src, dst) in plan[..made].iter().rev() {
+            if let Err(e) = std::fs::rename(dst, src) {
+                tracing::error!("{} could not go back to {}: {e}", dst.display(), src.display());
+            }
+        }
+        drop_empty(root, &names(true));
+    } else {
+        drop_empty(root, &names(false));
+    }
+    done
+}
+/// The old and new name of a folder, when these moves are nothing but giving it another one.
+fn whole(root: &Path, moves: &[(String, String)]) -> Option<(String, String)> {
+    let top = |i: usize| crate::recording::common(moves.iter().map(|m| if i == 0 { m.0.as_str() } else { m.1.as_str() }));
+    let (from, to) = (top(0), top(1));
+    let same = !from.is_empty() && !to.is_empty() && !to.starts_with(&from) && !from.starts_with(&to) && moves.iter().all(|(a, b)| a[from.len()..] == b[to.len()..]);
+    let (from, to) = (from.trim_end_matches('/'), to.trim_end_matches('/'));
+    let free = same && std::fs::symlink_metadata(root.join(to)).is_err() && !std::fs::symlink_metadata(root.join(from)).ok()?.is_symlink();
+    let all = free && walk(&root.join(from), &[]).ok()?.iter().all(|(f, _)| moves.iter().any(|m| m.0 == join(from, f)));
+    all.then(|| (from.to_owned(), to.to_owned()))
+}
+/// Drops the folders these files were in, if nothing is left there.
+fn drop_empty(root: &Path, files: &[String]) {
     for f in files {
-        let mut dir = inside(root, f)?;
+        let Ok(mut dir) = inside(root, f) else { continue };
         // Fails, and stops, at the first folder that still holds something.
         while dir.pop() && dir != root && std::fs::remove_dir(&dir).is_ok() {}
     }
-    Ok(())
+}
+
+/// Covers and notes that only belong to these files: what else is in their folders, when nothing there is
+/// part of something else, and files of the same name beside them. `others` are files of other titles.
+pub fn company(root: &Path, files: &[String], others: &std::collections::HashSet<&str>) -> Vec<String> {
+    let mine = |f: &str| files.iter().any(|x| x == f);
+    let top = crate::recording::common(files.iter().map(String::as_str));
+    let mut dirs: Vec<&str> = files.iter().map(|f| parent(f)).chain([top.trim_end_matches('/')]).collect();
+    dirs.sort_unstable();
+    dirs.dedup();
+    let mut out = std::collections::BTreeSet::new();
+    for d in dirs {
+        let below = |f: &&str| d.is_empty() || f.strip_prefix(d).is_some_and(|r| r.starts_with('/'));
+        if !d.is_empty() && !others.iter().any(|f| below(f)) {
+            let left = walk(&root.join(d), &[]).unwrap_or_default();
+            out.extend(left.into_iter().map(|(f, _)| join(d, &f)).filter(|f| !mine(f)));
+            continue;
+        }
+        for f in std::fs::read_dir(root.join(d)).into_iter().flatten().flatten().filter(|f| f.file_type().is_ok_and(|t| t.is_file())) {
+            let f = join(d, &f.file_name().to_string_lossy());
+            let same = files.iter().any(|x| parent(x) == d && media::stem(x) == media::stem(&f));
+            if same && !mine(&f) && !others.contains(f.as_str()) {
+                out.insert(f);
+            }
+        }
+    }
+    out.into_iter().collect()
 }
 
 /// Covers and notes in folders that lost their last book when these files were deleted.

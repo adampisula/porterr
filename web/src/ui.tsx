@@ -3,6 +3,7 @@ import { A } from '@solidjs/router';
 import Alert from 'lucide-solid/icons/circle-exclamation-point';
 import Book from 'lucide-solid/icons/book';
 import Headphones from 'lucide-solid/icons/headphones';
+import Cross from 'lucide-solid/icons/x';
 import Panels from 'lucide-solid/icons/panels-top-left';
 import { type Delivery, type Item, type Media, mediaName, percent, status } from './api';
 
@@ -61,7 +62,11 @@ export function Note(p: { bad?: boolean; children: JSX.Element }) {
 export function Dialog(p: { open: boolean; onClose: () => void; title: string; lead?: JSX.Element; children?: JSX.Element; actions: JSX.Element; onSubmit?: () => void }) {
   let el!: HTMLDialogElement;
   createEffect(() => {
-    if (p.open && !el.open) { el.showModal(); el.querySelector<HTMLElement>('[autofocus]')?.focus(); } else if (!p.open && el.open) el.close();
+    if (p.open && !el.open) {
+      el.showModal(); el.querySelector<HTMLElement>('[autofocus]')?.focus();
+      // While there is nothing to fill in yet, Enter must not press “Delete”.
+      if (document.activeElement?.closest('.sheet-foot')) el.querySelector('h2')?.focus();
+    } else if (!p.open && el.open) el.close();
   });
   onCleanup(() => el.open && el.close());
   // A press that starts inside and ends outside, as when selecting text, must not close it.
@@ -70,9 +75,11 @@ export function Dialog(p: { open: boolean; onClose: () => void; title: string; l
     <dialog ref={el} class="sheet" aria-label={p.title} onClose={() => p.open && p.onClose()} onPointerDown={(e) => { outside = e.target === el; }} onClick={(e) => e.target === el && outside && p.onClose()}>
       <Show when={p.open}>
         <form onSubmit={(e) => { e.preventDefault(); p.onSubmit?.(); }}>
-          <div class="sheet-head"><h2>{p.title}</h2><Show when={p.lead}><p class="muted">{p.lead}</p></Show></div>
+          <div class="sheet-head"><h2 tabindex="-1">{p.title}</h2><Show when={p.lead}><p class="muted">{p.lead}</p></Show></div>
           <Show when={p.children}><div class="sheet-body">{p.children}</div></Show>
           <div class="sheet-foot">{p.actions}</div>
+          {/* Last, so that a dialog opens with its first field in focus. */}
+          <button type="button" class="sheet-x" aria-label="Close" title="Close" onClick={p.onClose}><Cross class="i" aria-hidden="true" /></button>
         </form>
       </Show>
     </dialog>

@@ -15,7 +15,7 @@ use crate::media::{Media, Meta, Shelved, Work};
 use crate::torrent::Torrent;
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -213,8 +213,9 @@ pub trait Library: Send + Sync {
     fn folder(&self) -> Option<&Path> {
         None
     }
-    /// Everything it holds already. `skip` are folders inside it that belong to other libraries.
-    async fn list(&self, media: &[Media], skip: &[PathBuf]) -> Result<Vec<Held>>;
+    /// Everything of these types that it holds already. `ours` are the types it gets from Porterr.
+    /// `skip` are folders inside it that belong to other libraries.
+    async fn list(&self, media: &[Media], ours: &[Media], skip: &[PathBuf]) -> Result<Vec<Held>>;
     /// Makes the files of a listed work readable, in `scratch` if need be. Returns the folder they are in.
     async fn fetch(&self, work: &Work, scratch: &Path) -> Result<PathBuf>;
     /// Deletes files of a listed work.
@@ -241,6 +242,14 @@ pub trait Library: Send + Sync {
     async fn undo(&self, done: &Value) -> Result<()>;
     /// The cover, from the places that `list` gave. `had` is the mark of the one Porterr has, if any.
     async fn cover(&self, at: &[String], had: &str) -> Result<Found>;
+    /// How it names folders and files of this type, when Porterr can move them.
+    fn layout(&self, _: Media) -> Option<&str> {
+        None
+    }
+    /// Moves files within its folder, all of them or none. Returns what `undo` needs.
+    async fn arrange(&self, _: &[(String, String)]) -> Result<Value> {
+        anyhow::bail!("This app keeps its files to itself.")
+    }
     /// Drops what `undo` would have needed.
     async fn forget(&self, _done: &Value) {}
 }
@@ -280,6 +289,19 @@ pub struct Held {
     /// Whether they are in its folder, but the app doesn't know them.
     pub unseen: bool,
     pub cover: Places,
+    pub sound: Option<Sound>,
+}
+
+/// What an app says about audio that it keeps out of sight.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Sound {
+    /// “Read by Scott Brick”, or the name of a voice.
+    pub name: String,
+    /// Whether the app read the book aloud itself, instead of getting a recording.
+    pub made: bool,
+    /// The files it was made of, as far as the app knows.
+    pub files: Vec<String>,
 }
 
 #[derive(Debug, Clone)]

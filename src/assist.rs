@@ -3,6 +3,7 @@
 //! here, shown to an admin, and carried out by the same code that serves the buttons.
 
 use crate::api::App;
+use crate::arrange;
 use crate::checks;
 use crate::conn::{Assistant, Kind, Open};
 use crate::db::{self, Conn, ShelfRow};
@@ -71,6 +72,7 @@ struct Said {
     number: Value,
     year: Value,
     to: String,
+    folder: String,
     keep: i64,
     reason: String,
 }
@@ -91,6 +93,8 @@ struct Change {
     guess: bool,
     /// remove, when a person did it: the title and the library, for when they are gone.
     name: String,
+    /// arrange: the old and the new place of each file, in the folder of the library
+    files: Vec<(String, String)>,
 }
 
 const SYSTEM: &str = "You help someone keep their libraries of audiobooks, books and comics tidy. \
@@ -103,7 +107,8 @@ Actions:
 - correct: the details are wrong or incomplete. Give every detail as it should be, and leave a detail empty when it is right already or you don't know it. For the same mistake in several titles, make one suggestion per title. When only an author or series is spelled in different ways, you may list all their ids at once and leave the title empty.
 - In series goes the name of the series alone, and in number the place of the book in it. Every book of a series has exactly the same series, spelled as on the other lines: Dune and Dune Messiah both have the series \"Dune\", never \"Dune 1\" and \"Dune 2\". The Three-Body Problem and The Dark Forest both have \"Remembrance of Earth's Past\".
 - remove: the same title is in the same library twice. Give the ids to remove, and in keep the id of the better copy that stays. Copies in different libraries are there on purpose, and two books of one series are two titles.
-- move: a title is of a type that its library isn't for. Give the short name of the right library in to. To rename files that don't say what they are, move them to the library they are in.
+- arrange: the files of a title lie badly in the folder of their library: loose, in a folder named like a download, or with names that don't say what they are. This moves and renames files and makes the folders they need. Leave folder empty to follow the layout of the library, which is almost always right. Only when the person asks for another order, give the folder in folder, such as Science Fiction/Dune. Porterr adds a folder for each title where the library needs one. Not for a library that hides its files.
+- move: a title is of a type that its library isn't for. Give the short name of the right library in to.
 - copy: a title should also be in another library. Only when the person asks for it.
 - advise: something worth knowing that no other action covers, such as a volume missing in the middle of a series. Say in reason what the person can do.
 
@@ -117,6 +122,7 @@ Look at every line for:
 - a book that you know belongs to a series, without its series and number
 - the same title twice in one library, also when one of them is spelled differently
 - a title in a library that doesn't fit it
+- a first file whose folders are a mess compared with the layout of the library. Folders that are clear in another way are fine
 
 Rules:
 - Suggest what you are certain of, and leave out the rest. A list without mistakes gets an empty list of suggestions.
@@ -133,12 +139,12 @@ An example, whose ids don't exist in the real list. For these titles:
 73 | OLD | book | Ulysses | Joyce James |  |  |  | 1 | ulysses(1).epub | 
 a good answer is:
 {\"notes\": \"71 file name as title, author reversed, second book of The Lord of the Rings. 72 and 73 are the same book in OLD, 72 is tidier.\", \"suggestions\": [\
-{\"action\": \"correct\", \"ids\": [71], \"title\": \"The Two Towers\", \"author\": \"J.R.R. Tolkien\", \"series\": \"The Lord of the Rings\", \"number\": \"2\", \"year\": \"1954\", \"to\": \"\", \"keep\": 0, \"reason\": \"The title is a file name, and the series was missing.\"}, \
-{\"action\": \"remove\", \"ids\": [73], \"title\": \"\", \"author\": \"\", \"series\": \"\", \"number\": \"\", \"year\": \"\", \"to\": \"\", \"keep\": 72, \"reason\": \"The same book is there twice.\"}]}";
+{\"action\": \"correct\", \"ids\": [71], \"title\": \"The Two Towers\", \"author\": \"J.R.R. Tolkien\", \"series\": \"The Lord of the Rings\", \"number\": \"2\", \"year\": \"1954\", \"to\": \"\", \"folder\": \"\", \"keep\": 0, \"reason\": \"The title is a file name, and the series was missing.\"}, \
+{\"action\": \"remove\", \"ids\": [73], \"title\": \"\", \"author\": \"\", \"series\": \"\", \"number\": \"\", \"year\": \"\", \"to\": \"\", \"folder\": \"\", \"keep\": 72, \"reason\": \"The same book is there twice.\"}]}";
 
 fn schema() -> Value {
     let (text, id) = (json!({ "type": "string" }), json!({ "type": "integer" }));
-    let fields = json!({ "action": { "type": "string", "enum": ["correct", "remove", "move", "copy", "advise"] }, "ids": { "type": "array", "items": id }, "title": text, "author": text, "series": text, "number": text, "year": text, "to": text, "keep": id, "reason": text });
+    let fields = json!({ "action": { "type": "string", "enum": ["correct", "remove", "arrange", "move", "copy", "advise"] }, "ids": { "type": "array", "items": id }, "title": text, "author": text, "series": text, "number": text, "year": text, "to": text, "folder": text, "keep": id, "reason": text });
     let names: Vec<_> = fields.as_object().unwrap().keys().cloned().collect();
     json!({ "type": "object", "additionalProperties": false, "required": ["notes", "suggestions"], "properties": { "notes": text, "suggestions": { "type": "array", "items": { "type": "object", "additionalProperties": false, "required": names, "properties": fields } } } })
 }
@@ -251,12 +257,15 @@ struct Places {
     folders: BTreeSet<i64>,
     /// Those whose recordings are part of an e-book, which has the details.
     asks: BTreeSet<i64>,
+    /// The types each is for: those it gets, and those that are in it.
+    holds: BTreeMap<i64, BTreeSet<Media>>,
 }
 impl Places {
-    fn read(app: &App) -> Result<Places> {
+    fn read(app: &App, rows: &[ShelfRow]) -> Result<Places> {
         let all = app.db.active(Kind::Library, None)?;
         let those = |f: &dyn Fn(&dyn crate::conn::Library) -> bool| all.iter().filter(|l| app.library(l.id).is_ok_and(|x| f(&*x))).map(|l| l.id).collect();
-        Ok(Places { folders: those(&|l| l.folder().is_some()), asks: those(&|l| l.asks(Media::Audiobook)), all })
+        let holds = all.iter().map(|l| (l.id, l.media.iter().copied().chain(rows.iter().filter(|r| r.library_id == l.id).map(|r| r.media)).collect())).collect();
+        Ok(Places { holds, folders: those(&|l| l.folder().is_some()), asks: those(&|l| l.asks(Media::Audiobook)), all })
     }
     /// Whether its details belong to something else that is listed too.
     fn part(&self, r: &ShelfRow) -> bool {
@@ -265,9 +274,14 @@ impl Places {
 }
 
 async fn look(app: &Arc<App>, model: Option<&dyn Assistant>, rows: &[ShelfRow], wish: &str) -> Result<()> {
-    let places = Places::read(app)?;
+    let places = Places::read(app, rows)?;
     let label = |id: i64| places.all.iter().find(|l| l.id == id).map_or("", |l| &l.label);
-    let about = places.all.iter().map(|l| format!("{}: {}, a library for {}", l.label, l.name, l.media.iter().map(|m| format!("{}s", m.word())).collect::<Vec<_>>().join(" and "))).collect::<Vec<_>>().join("\n");
+    let about = places.all.iter().map(|l| {
+        let holds = &places.holds[&l.id];
+        let library = app.library(l.id).ok().filter(|x| x.folder().is_some());
+        let layouts: Vec<String> = holds.iter().filter_map(|m| Some(format!("{}s as {}", m.word(), library.as_ref()?.layout(*m)?))).collect();
+        format!("{}: {}, a library for {}. {}", l.label, l.name, holds.iter().map(|m| format!("{}s", m.word())).collect::<Vec<_>>().join(" and "), if layouts.is_empty() { "It hides its files".to_owned() } else { format!("Its layout: {}", layouts.join(", ")) })
+    }).collect::<Vec<_>>().join("\n");
     // Someone who asks for something gets that, and nothing else.
     let own = wish.is_empty();
     let ask = if own { String::new() } else { format!("\nThe person asks for this, which goes before what you would look for yourself:\n{wish}\n") };
@@ -294,7 +308,8 @@ async fn look(app: &Arc<App>, model: Option<&dyn Assistant>, rows: &[ShelfRow], 
         app.assist_changed();
     }
     let mut misses = 0;
-    let spelling = checks::Spelling::of(&app.db.shelf("1", &[])?);
+    let all = app.db.shelf("1", &[])?;
+    let spelling = checks::Spelling::of(&all);
     for part in rows.chunks(model.map_or(20, |m| m.batch())) {
         // Few at a time, to go easy on the lookups.
         let mut known: HashMap<i64, checks::Known> = HashMap::new();
@@ -326,6 +341,17 @@ async fn look(app: &Arc<App>, model: Option<&dyn Assistant>, rows: &[ShelfRow], 
                 found += 1;
                 dealt.extend(ids.iter().map(|i| (*i, "details")));
             }
+            // Where files go depends on the details, so these come first.
+            let still: Vec<&ShelfRow> = part.iter().filter(|r| places.folders.contains(&r.library_id) && r.state != "unsure" && !matches!(dealt.get(&r.id), Some(&("details" | "copies")))).collect();
+            for r in still {
+                let library = app.library(r.library_id)?;
+                let Ok(files) = arrange::moves(&*library, r, "", &arrange::others(&all, r)) else { continue };
+                if let Some(why) = arrange::untidy(r, &files) {
+                    keep(app, "arrange", &[r.id], &Change { files, ..Change::default() }, &why)?;
+                    found += 1;
+                    dealt.entry(r.id).or_insert("folders");
+                }
+            }
             app.assist_changed();
         }
         let Some(model) = model else { continue };
@@ -333,7 +359,7 @@ async fn look(app: &Arc<App>, model: Option<&dyn Assistant>, rows: &[ShelfRow], 
         let done: Vec<String> = part.iter().filter_map(|r| Some(format!("{} ({})", r.id, dealt.get(&r.id)?))).collect();
         let done = if done.is_empty() { String::new() } else { format!("\nPorterr already suggests something for these, so leave that out: {}\n", done.join(", ")) };
         let rest: Vec<ShelfRow> = part.iter().filter(|r| !dealt.contains_key(&r.id)).cloned().collect();
-        let text = format!("Libraries:\n{about}\n{ask}\nTitles:\n{list}\n{}{done}\nAnswer with JSON: {{\"notes\", \"suggestions\": [{{\"action\", \"ids\", \"title\", \"author\", \"series\", \"number\", \"year\", \"to\", \"keep\", \"reason\"}}]}}. Use \"\" for text and 0 for keep where they don’t apply.", hints(&rest));
+        let text = format!("Libraries:\n{about}\n{ask}\nTitles:\n{list}\n{}{done}\nAnswer with JSON: {{\"notes\", \"suggestions\": [{{\"action\", \"ids\", \"title\", \"author\", \"series\", \"number\", \"year\", \"to\", \"folder\", \"keep\", \"reason\"}}]}}. Use \"\" for text and 0 for keep where they don’t apply.", hints(&rest));
         let asking = |on: bool| {
             if let Some(run) = app.assist.run.lock().unwrap().as_mut() {
                 run.asking = on;
@@ -354,7 +380,7 @@ async fn look(app: &Arc<App>, model: Option<&dyn Assistant>, rows: &[ShelfRow], 
         let said: Vec<Said> = list.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect();
         info!("assistant: {} titles, {} ideas", part.len(), said.len());
         for s in said {
-            if dealt.iter().any(|(id, what)| s.ids.contains(id) && matches!((s.action.as_str(), *what), ("correct", "details") | ("remove", "copies") | ("advise", "gap in the series"))) {
+            if dealt.iter().any(|(id, what)| s.ids.contains(id) && matches!((s.action.as_str(), *what), ("correct", "details") | ("remove", "copies") | ("advise", "gap in the series") | ("arrange" | "move", "folders"))) {
                 continue;
             }
             if let Err(e) = consider(app, &places, part, s, !own).await {
@@ -442,7 +468,9 @@ async fn consider(app: &Arc<App>, places: &Places, part: &[ShelfRow], s: Said, a
     // “Move it to where it is” with new details means: correct it.
     let stays = |r: &&ShelfRow| libraries.iter().any(|l| l.id == r.library_id && (l.label.eq_ignore_ascii_case(s.to.trim()) || l.name.eq_ignore_ascii_case(s.to.trim())));
     let fixes = s.action == "move" && rows.iter().all(stays) && corrected(rows[0].current(), &s, None).is_some();
-    match if fixes { "correct" } else { s.action.as_str() } {
+    // And without any it means: rename its files.
+    let renames = s.action == "move" && !fixes && rows.iter().all(stays);
+    match if fixes { "correct" } else if renames { "arrange" } else { s.action.as_str() } {
         "correct" => {
             let mut groups: BTreeMap<String, Vec<&ShelfRow>> = BTreeMap::new();
             rows.iter().for_each(|r| groups.entry(group(r.media, &r.meta)).or_default().push(r));
@@ -491,6 +519,22 @@ async fn consider(app: &Arc<App>, places: &Places, part: &[ShelfRow], s: Said, a
             let going: Vec<i64> = ids.into_iter().chain([s.keep]).filter(|id| *id != keeper.id).collect();
             keep(app, "remove", &going, &Change { keep: keeper.id, ..Change::default() }, &why)?;
         }
+        "arrange" => {
+            let all = app.db.shelf("1", &[])?;
+            let folder = s.folder.trim();
+            for r in rows {
+                // The layout only helps when it is known what it is.
+                if !places.folders.contains(&r.library_id) || folder.is_empty() && r.state == "unsure" {
+                    continue;
+                }
+                let library = app.library(r.library_id)?;
+                let Ok(files) = arrange::moves(&*library, r, folder, &arrange::others(&all, r)) else { continue };
+                // A clear order that isn't the layout's is a matter of taste, which is for the person.
+                if asked || arrange::untidy(r, &files).is_some() || checks::rough(&Meta { title: media::stem(&r.files[0].path).to_owned(), ..Meta::default() }) {
+                    keep(app, "arrange", &[r.id], &Change { files, ..Change::default() }, &why)?;
+                }
+            }
+        }
         action @ ("move" | "copy") => {
             let want = s.to.trim();
             let to = libraries.iter().find(|l| l.label.eq_ignore_ascii_case(want) || l.name.eq_ignore_ascii_case(want)).context("no such library")?;
@@ -498,11 +542,7 @@ async fn consider(app: &Arc<App>, places: &Places, part: &[ShelfRow], s: Said, a
             for r in rows {
                 // A library that takes books is a fine place for one, however many others do too.
                 let home = libraries.iter().find(|l| l.id == r.library_id).context("no library")?;
-                if !asked && (action == "copy" || to.id != home.id && home.receives && home.media.contains(&r.media)) {
-                    continue;
-                }
-                // Renaming only helps when the name is known to be right.
-                if to.id == home.id && r.state == "unsure" {
+                if !asked && (action == "copy" || home.receives && places.holds[&home.id].contains(&r.media)) {
                     continue;
                 }
                 let order = Order { ids: vec![r.id], to: vec![to.id], moves: action == "move", trust: true };
@@ -522,7 +562,8 @@ async fn consider(app: &Arc<App>, places: &Places, part: &[ShelfRow], s: Said, a
 
 fn keep(app: &App, kind: &str, ids: &[i64], c: &Change, why: &str) -> Result<()> {
     // Advice is the same when it is about the same titles, however it is worded.
-    let mark = json!([kind, ids, c.meta.as_ref().map(|m| json!([m.title, m.authors, m.series, m.number])), c.to]).to_string();
+    let mark = json!([kind, ids, c.meta.as_ref().map(|m| json!([m.title, m.authors, m.series, m.number])), c.to]);
+    let mark = if c.files.is_empty() { mark } else { json!([mark, c.files]) }.to_string();
     let db = app.db.lock();
     let known: bool = db.query_row("SELECT EXISTS (SELECT 1 FROM suggestions WHERE mark = ?1 AND state IN ('open', 'dismissed'))", [&mark], |r| r.get(0))?;
     if !known {
@@ -591,7 +632,7 @@ pub fn view(app: &App) -> Result<Value> {
         };
         out.push(json!({
             "id": s.id, "kind": s.kind, "why": s.why, "state": s.state, "result": s.result, "undo": s.undo.is_some(), "titles": mine.iter().map(|r| title(r)).collect::<Vec<_>>(),
-            "meta": s.change.meta, "checked": s.change.checked, "guess": s.change.guess, "name": s.change.name, "to": conns.get(&s.change.to).map(|c| json!({ "label": c.label, "library": c.name })), "keep": rows.get(&s.change.keep).map(title), "how": how, "paths": paths,
+            "meta": s.change.meta, "checked": s.change.checked, "guess": s.change.guess, "files": s.change.files, "name": s.change.name, "to": conns.get(&s.change.to).map(|c| json!({ "label": c.label, "library": c.name })), "keep": rows.get(&s.change.keep).map(title), "how": how, "paths": paths,
         }));
     }
     let who = app.db.active(Kind::Assistant, None)?.into_iter().next().map(|c| json!({ "name": c.name, "type": c.type_id, "url": c.settings.get("url"), "model": c.settings.get("model") }));
@@ -632,6 +673,7 @@ async fn apply(app: &Arc<App>, id: i64, by: &str) -> Result<String> {
     match s.kind.as_str() {
         "correct" => correct(app, id).await,
         "remove" => remove(app, &s).await,
+        "arrange" => rearrange(app, &s).await,
         "copy" | "move" => {
             let media = at_rest(app, &s.ids)?.first().map(|r| r.media);
             let asks = media.is_some_and(|m| app.library(s.change.to).is_ok_and(|l| l.asks(m)));
@@ -643,6 +685,40 @@ async fn apply(app: &Arc<App>, id: i64, by: &str) -> Result<String> {
         }
         _ => bail!("There is nothing to do for Porterr here."),
     }
+}
+
+/// Moves the files of one title within its library.
+async fn rearrange(app: &Arc<App>, s: &Row) -> Result<String> {
+    let _turn = app.assist.turn.lock().await;
+    let row = at_rest(app, &s.ids)?.pop().context("It is no longer in the library.")?;
+    // What a person read is what happens, even if the details have changed since.
+    let here: HashSet<&str> = s.change.files.iter().map(|(a, _)| a.as_str()).collect();
+    ensure!(row.files.iter().any(|f| here.contains(f.path.as_str())), "Its files were moved since. Look again.");
+    let library = app.library(row.library_id)?;
+    // Other titles may have moved in the meantime.
+    let all = app.db.shelf("1", &[])?;
+    arrange::nested(&*library, row.media, &s.change.files, &arrange::others(&all, &row))?;
+    let done = library.arrange(&s.change.files).await?;
+    app.db.lock().execute("UPDATE suggestions SET undo = ?2 WHERE id = ?1", params![s.id, json!({ "metas": [], "apps": [[row.id, row.library_id, done]] }).to_string()])?;
+    refile(app, row.id, &s.change.files)?;
+    app.read_again([row.library_id]);
+    app.read_later(vec![row.library_id], &[20, 60]);
+    info!("arranged “{}”", row.meta.title);
+    let to = crate::recording::common(s.change.files.iter().map(|(_, b)| b.as_str()));
+    let n = s.change.files.len();
+    Ok(format!("Moved {n} {} to {}", if n == 1 { "file" } else { "files" }, if to.is_empty() { "the top of the library" } else { to.trim_end_matches('/') }))
+}
+/// Notes new places, so that the title is known again when the library is read.
+fn refile(app: &App, id: i64, moves: &[(String, String)]) -> Result<()> {
+    let Some(r) = app.db.shelf("shelf.id = ?1", &[&id])?.pop() else { return Ok(()) };
+    let mut files = r.files;
+    for f in &mut files {
+        if let Some((_, to)) = moves.iter().find(|(from, _)| *from == f.path) {
+            f.path = to.clone();
+        }
+    }
+    app.db.lock().execute("UPDATE shelf SET files = ?2 WHERE id = ?1", params![id, db::text(&files)])?;
+    Ok(())
 }
 
 /// Notes a correction that a person made on the Library page, so that it can be carried out alike.
@@ -793,6 +869,9 @@ pub async fn undo(app: &Arc<App>, id: i64) -> Result<()> {
     // The last step first, and each step that worked is forgotten at once.
     while let Some(a) = undo["apps"].as_array_mut().and_then(Vec::pop) {
         app.library(a[1].as_i64().context("no library")?)?.undo(&a[2]).await?;
+        if let (Some(id), Ok(moves)) = (a[0].as_i64(), serde_json::from_value::<Vec<(String, String)>>(a[2]["moved"].clone())) {
+            refile(app, id, &moves.into_iter().map(|(from, to)| (to, from)).collect::<Vec<_>>())?;
+        }
         app.db.lock().execute("UPDATE suggestions SET undo = ?2 WHERE id = ?1", params![id, undo.to_string()])?;
         app.read_again(a[1].as_i64());
     }
@@ -825,7 +904,7 @@ mod tests {
     use super::*;
 
     fn row() -> ShelfRow {
-        ShelfRow { id: 9, library_id: 1, media: Media::Book, name: String::new(), files: vec![], size: 0, meta: Meta::default(), candidates: vec![], state: "sure".into(), shown: None, unseen: false, art: String::new(), art_at: Default::default(), art_tag: String::new() }
+        ShelfRow { id: 9, library_id: 1, media: Media::Book, name: String::new(), files: vec![], size: 0, meta: Meta::default(), candidates: vec![], state: "sure".into(), shown: None, unseen: false, art: String::new(), art_at: Default::default(), art_tag: String::new(), sound: None }
     }
 
     #[test]

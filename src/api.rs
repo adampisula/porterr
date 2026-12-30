@@ -457,7 +457,7 @@ async fn search(State(app): State<Arc<App>>, _: User, Json(b): Json<Ask>) -> Api
 async fn shelf(State(app): State<Arc<App>>, _: User) -> Api<Json<Value>> {
     let rows = app.db.shelf("1 ORDER BY shelf.id", &[])?;
     let groups = crate::shelf::titles(&rows);
-    Ok(Json(rows.iter().zip(groups).map(|(r, group)| json!({ "id": r.id, "library_id": r.library_id, "media": r.media, "group": group, "title": r.meta.title, "author": r.meta.authors.join(", "), "series": r.meta.series, "number": r.meta.number, "cover": r.cover(), "own": !r.art.is_empty(), "size": r.size, "files": r.files.len(), "state": r.state, "unseen": r.unseen })).collect()))
+    Ok(Json(rows.iter().zip(groups).map(|(r, group)| json!({ "id": r.id, "library_id": r.library_id, "media": r.media, "group": group, "title": r.meta.title, "author": r.meta.authors.join(", "), "series": r.meta.series, "number": r.meta.number, "cover": r.cover(), "own": !r.art.is_empty(), "size": r.size, "files": r.files.len(), "state": r.state, "unseen": r.unseen, "voice": r.sound.as_ref().map(|s| &s.name), "made": r.sound.as_ref().is_some_and(|s| s.made) })).collect()))
 }
 
 /// A cover that a library has. Its name is made of what is in it, so it never changes.
